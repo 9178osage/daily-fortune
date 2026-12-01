@@ -4,8 +4,8 @@
 import sys
 from pathlib import Path
 
-if sys.version_info < (3, 9):
-    raise SystemExit("今日运势需要 Python 3.9 或更新版本。")
+if sys.version_info < (3, 11):
+    raise SystemExit("今日运势需要 Python 3.11 或更新版本。")
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))

@@ -45,6 +45,32 @@ class WindowsTests(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(process.returncode, expected_exit, process.stdout + process.stderr)
+        return process
+
+    def interrupt_after_move(self, action, count):
+        driver = """
+import os
+import sys
+from scripts import manage_install
+
+rename = manage_install.rename_exclusive
+remaining = int(sys.argv.pop(1))
+
+def interrupt(source, target):
+    global remaining
+    rename(source, target)
+    remaining -= 1
+    if remaining == 0:
+        os._exit(73)
+
+manage_install.rename_exclusive = interrupt
+raise SystemExit(manage_install.main())
+"""
+        process = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(count), action, "--prefix", str(self.installation)],
+            cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(process.returncode, 73, process.stdout + process.stderr)
 
     def run_launcher(self, *args, source=False, expected_exit=0):
         if source:
@@ -101,6 +127,7 @@ class WindowsTests(unittest.TestCase):
 
         self.manage("update")
         self.assertIn(__version__, self.run_launcher("--version"))
+        self.assertIn("sys.version_info >= (3, 11)", launcher.read_text(encoding="ascii"))
         self.assertEqual(identity.read_bytes(), original_identity)
         self.assertEqual(self.run_launcher(*PREVIEW_ARGS), source_preview)
         self.assertIn("同日诸元未变", self.run_launcher())
@@ -112,6 +139,51 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(identity.read_bytes(), original_identity)
         self.manage("install")
         self.assertIn("同日诸元未变", self.run_launcher())
+
+    def test_update_recovers_after_process_termination(self):
+        source_directory = self.previous_release()
+        for move in (2, 7):
+            with self.subTest(move=move):
+                self.manage("install", source_directory=source_directory)
+                self.run_launcher("--plain")
+                state = {path.name: path.read_bytes() for path in
+                         (self.installation / "state").iterdir()}
+
+                self.interrupt_after_move("update", move)
+                pending = self.installation / ".daily-fortune-transaction"
+                self.assertTrue((pending / "app/main.py").is_file())
+                if move == 2:
+                    self.assertFalse((self.installation / "app").exists())
+                else:
+                    self.interrupt_after_move("update", 1)
+                    self.assertFalse((self.installation / "receipt.json").exists())
+
+                result = self.manage("update")
+                self.assertIn("已恢复上次未完成", result.stdout)
+                self.assertFalse(pending.exists())
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in
+                     (self.installation / "state").iterdir()},
+                    state,
+                )
+                self.assertIn(__version__, self.run_launcher("--version"))
+                self.assertIn("同日诸元未变", self.run_launcher())
+                self.manage("uninstall")
+
+    def test_uninstall_recovers_after_process_termination(self):
+        self.manage("install")
+        self.run_launcher("--plain")
+        receipt = (self.installation / "receipt.json").read_bytes()
+
+        self.interrupt_after_move("uninstall", 3)
+        self.assertFalse((self.installation / "bin/daily-fortune.cmd").exists())
+        self.assertEqual((self.installation / "receipt.json").read_bytes(), receipt)
+
+        result = self.manage("update")
+        self.assertIn("已恢复上次未完成", result.stdout)
+        self.assertEqual((self.installation / "receipt.json").read_bytes(), receipt)
+        self.assertIn("同日诸元未变", self.run_launcher())
+        self.manage("uninstall")
 
     def test_custom_prefix_uses_its_own_state(self):
         self.installation = self.external_directory / "自定义 安装"

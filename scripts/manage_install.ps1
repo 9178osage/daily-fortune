@@ -11,7 +11,7 @@ if ($PSBoundParameters.ContainsKey('Prefix')) {
     $arguments += @('--prefix', $Prefix)
 }
 
-$versionCheck = 'import sys; raise SystemExit(not sys.version_info >= (3, 9))'
+$versionCheck = 'import sys; raise SystemExit(not sys.version_info >= (3, 11))'
 foreach ($name in @('python.exe', 'py.exe')) {
     $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $command) {
@@ -28,5 +28,5 @@ foreach ($name in @('python.exe', 'py.exe')) {
     }
 }
 
-[Console]::Error.WriteLine('Daily Fortune requires Python 3.9 or newer: https://www.python.org/downloads/windows/')
+[Console]::Error.WriteLine('Daily Fortune requires Python 3.11 or newer: https://www.python.org/downloads/windows/')
 exit 1

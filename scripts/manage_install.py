@@ -2,8 +2,8 @@
 """Install, update, and remove the offline CLI using verified receipts."""
 import sys
 
-if sys.version_info < (3, 9):
-    print("需要 Python 3.9 或更新版本：https://www.python.org/downloads/", file=sys.stderr)
+if sys.version_info < (3, 11):
+    print("需要 Python 3.11 或更新版本：https://www.python.org/downloads/", file=sys.stderr)
     sys.exit(1)
 
 import argparse
@@ -180,11 +180,11 @@ def launcher_bytes(prefix):
             'setlocal DisableDelayedExpansion\r\n'
             'set NoDefaultCurrentDirectoryInExePath=1\r\n'
             'set "DAILY_FORTUNE_HOME=%~dp0..\\state"\r\n'
-            'python.exe -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 9))" >nul 2>&1\r\n'
+            'python.exe -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 11))" >nul 2>&1\r\n'
             'if not errorlevel 1 goto use-python\r\n'
-            'py.exe -3 -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 9))" >nul 2>&1\r\n'
+            'py.exe -3 -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 11))" >nul 2>&1\r\n'
             'if not errorlevel 1 goto use-py\r\n'
-            'echo Daily Fortune requires Python 3.9 or newer. 1>&2\r\n'
+            'echo Daily Fortune requires Python 3.11 or newer. 1>&2\r\n'
             'exit /b 1\r\n'
             ':use-python\r\n'
             'python.exe -I -B "%~dp0..\\app\\main.py" %*\r\n'
@@ -594,7 +594,11 @@ def update(prefix):
     launcher_key = LAUNCHER.as_posix()
     launcher_hash = old_files[launcher_key]
     replacement = None
-    if not WINDOWS and os.environ.get("PYTHON"):
+    if WINDOWS:
+        candidate = launcher_bytes(prefix)
+        if digest(candidate) != launcher_hash:
+            replacement = candidate
+    elif os.environ.get("PYTHON"):
         candidate = launcher_bytes(prefix)
         if digest(candidate) != launcher_hash:
             replacement = candidate

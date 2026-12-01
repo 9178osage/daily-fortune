@@ -18,7 +18,7 @@
 
 ## 快速开始
 
-需要 Python 3.9 或更高版本。在 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases) 选择版本，下载该版本的 `daily-fortune-vX.Y.Z.zip` 和 `SHA256SUMS.txt`，校验后解压。macOS 可在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`。Windows 可用 `Get-FileHash -Algorithm SHA256` 计算 ZIP 的哈希，再与 `SHA256SUMS.txt` 对照。
+需要 Python 3.11 或更高版本。在 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases) 选择版本，下载该版本的 `daily-fortune-vX.Y.Z.zip` 和 `SHA256SUMS.txt`，校验后解压。macOS 可在下载目录执行 `shasum -a 256 -c SHA256SUMS.txt`。Windows 可用 `Get-FileHash -Algorithm SHA256` 计算 ZIP 的哈希，再与 `SHA256SUMS.txt` 对照。
 
 如果 GitHub 自动生成的源码 ZIP 下载中断，请重新下载完整文件再校验。也可以用 Git 获取当前源码。进入解压或克隆得到的目录后，执行对应平台的安装命令。
 
@@ -197,7 +197,7 @@ JSON 规定使用紧凑分隔符和原始 Unicode；摘要按大端整数读取�
 
 ## 开发与测试
 
-1.6.0 已在 GitHub Actions 上通过 Windows（Python 3.9、3.13）和 macOS（Python 3.13）测试。Windows 用例涵盖中文路径、并发抽签、安装、升级、卸载重装及记录保留。1.6.1 增加了跨平台路径边界、安装回滚、控制台状态和输出语气回归。[查看 1.6.0 测试结果](https://github.com/9178osage/daily-fortune/actions/runs/43582674509)
+1.6.0 已在 GitHub Actions 上通过 Windows（Python 3.9、3.13）和 macOS（Python 3.13）测试；这是历史版本记录，当前版本要求 Python 3.11 或更高版本。Windows 用例涵盖中文路径、并发抽签、安装、升级、卸载重装及记录保留。1.6.1 增加了跨平台路径边界、安装回滚、控制台状态和输出语气回归。[查看 1.6.0 测试结果](https://github.com/9178osage/daily-fortune/actions/runs/43582674509)
 
 在 macOS 上运行全套测试。
 
@@ -222,7 +222,7 @@ py -3 -B -m unittest -v tests.test_engine tests.test_cli tests.test_windows
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-dev.txt
+python -m pip install --require-hashes -r requirements-dev.txt
 python -m mypy --no-incremental --platform darwin --exclude 'daily_fortune/_windows\.py$'
 python -m mypy --no-incremental --platform win32
 python -m ruff check .

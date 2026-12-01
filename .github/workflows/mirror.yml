@@ -5,6 +5,9 @@ on:
   delete:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: gitlab-mirror
   cancel-in-progress: false

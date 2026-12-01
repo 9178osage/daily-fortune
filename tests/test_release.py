@@ -22,6 +22,7 @@ class ReleaseTests(unittest.TestCase):
                 '__version__ = "1.6.1"\n', encoding="utf-8"
             )
             (source / "main.py").write_text("tagged source\n", encoding="utf-8")
+            (source / "LICENSE").write_text("MIT License\n", encoding="utf-8")
             subprocess.run(["git", "init", "-q", str(source)], check=True)
             subprocess.run(
                 ["git", "-C", str(source), "config", "user.email", "test@example.com"],
@@ -53,6 +54,7 @@ class ReleaseTests(unittest.TestCase):
                     package.read("daily-fortune-v1.6.1/main.py"), b"tagged source\n"
                 )
                 self.assertIn("daily-fortune-v1.6.1/daily_fortune/__init__.py", names)
+                self.assertIn("daily-fortune-v1.6.1/LICENSE", names)
             with self.assertRaisesRegex(ValueError, "版本标签"):
                 build_release("not-a-version", dist, source)
             with self.assertRaisesRegex(ValueError, "未找到 Git 标签"):

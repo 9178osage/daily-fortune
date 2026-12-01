@@ -106,8 +106,8 @@ fortune 项目说明本地内容库可以快速运行；Horoscope Daily 的公�
 - **安装、升级与备份。** 同一文件系统内成功的 `os.rename()` 或 `os.replace()` 对单次重命名提供原子性。采用替换前应核验清单和同名目标，在切换程序前保留可恢复的旧版本，并将匿名标识和抽签记录纳入本地状态保留范围。程序目录、启动器和清单的多步切换需要各自的失败检查与回退验证。 [Python `os.rename`](https://docs.python.org/3.9/library/os.html#os.rename) · [Python `os.replace`](https://docs.python.org/3.9/library/os.html#os.replace)
 
 
-- **验证环境与版本。** Python 的隔离模式忽略 PYTHON 环境变量。真实启动器继续使用隔离模式，哈希种子和输出编码回归则直接启动非隔离的 Python 进程。Python 3.9 与 3.10 已结束维护，本项目保留 3.9 运行兼容，新装可从仍受维护的版本中选择。 [Python 隔离模式](https://docs.python.org/3.9/using/cmdline.html#cmdoption-I) · [Python 版本状态](https://devguide.python.org/versions/)
-- **未设置窗口尺寸的伪终端。** Python 3.11 起在系统返回零列时使用预设尺寸，本项目为 Python 3.9 补上同样的回退。中文标点避头尾参考 Unicode 换行规则。 [Python 窗口尺寸](https://docs.python.org/3/library/shutil.html#shutil.get_terminal_size) · [Unicode UAX #14](https://www.unicode.org/reports/tr14/)
+- **验证环境与版本。** Python 的隔离模式忽略 PYTHON 环境变量。真实启动器继续使用隔离模式，哈希种子和输出编码回归则直接启动非隔离的 Python 进程。Python 3.9 与 3.10 已结束维护，当前版本要求 Python 3.11 或更高版本。 [Python 隔离模式](https://docs.python.org/3/using/cmdline.html#cmdoption-I) · [Python 版本状态](https://devguide.python.org/versions/)
+- **未设置窗口尺寸的伪终端。** Python 3.11 起在系统返回零列时使用预设尺寸，本项目仍保留显式零列检查，以兼容返回值异常或被替代的终端环境。中文标点避头尾参考 Unicode 换行规则。 [Python 窗口尺寸](https://docs.python.org/3/library/shutil.html#shutil.get_terminal_size) · [Unicode UAX #14](https://www.unicode.org/reports/tr14/)
 
 Apple Terminal 的指南首页和窗口设置页本次直接打开返回 429。上面列出的文本与高级设置页已实际打开，并用于核对相关行为。
 

@@ -78,7 +78,7 @@ def main(argv=None):
             from ._windows import virtual_terminal
 
             colors = virtual_terminal(sys.stdout)
-        # Python 3.9 can return zero columns for an unconfigured PTY.
+        # An unconfigured terminal can still report zero columns.
         width = shutil.get_terminal_size(fallback=(76, 24)).columns or 76
         draw = nullcontext(True) if args.date or args.full else daily_draw(directory, day)
         with colors as color:

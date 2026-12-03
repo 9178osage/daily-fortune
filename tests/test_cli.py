@@ -383,6 +383,30 @@ class CliTests(unittest.TestCase):
         self.assertTrue(unrelated.exists())
         self.assertTrue((self.state / f"drawn-{today.isoformat()}").exists())
 
+    def test_old_draw_marker_cleanup_tolerates_concurrent_removal(self):
+        self.state.mkdir(mode=0o700)
+        today = date(2026, 11, 8)
+        old_marker = self.state / (
+            f"drawn-{(today - timedelta(days=DRAW_HISTORY_DAYS + 1)).isoformat()}"
+        )
+        old_marker.write_bytes(b"1")
+        original_lstat = Path.lstat
+        removed_by_other_process = False
+
+        def racing_lstat(path):
+            nonlocal removed_by_other_process
+            info = original_lstat(path)
+            if path == old_marker and not removed_by_other_process:
+                old_marker.unlink()
+                removed_by_other_process = True
+            return info
+
+        with patch.object(Path, "lstat", new=racing_lstat):
+            with daily_draw(self.state, today):
+                pass
+        self.assertTrue(removed_by_other_process)
+        self.assertFalse(old_marker.exists())
+
     def test_state_directory_rejects_relative_or_unresolvable_paths(self):
         for setting in ("relative-state", "~daily-fortune-user-that-does-not-exist/state"):
             with self.subTest(setting=setting):

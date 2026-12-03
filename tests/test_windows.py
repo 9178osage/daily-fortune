@@ -198,6 +198,47 @@ raise SystemExit(manage_install.main())
         self.assertFalse((self.local_data / "daily-fortune").exists())
         self.manage("uninstall", "-Prefix", self.installation)
 
+    def test_launcher_restores_console_codepage(self):
+        probe = subprocess.run(
+            ["cmd.exe", "/d", "/c", "chcp"], capture_output=True, text=True
+        )
+        if probe.returncode:
+            self.skipTest("此 runner 没有可切换的 Windows 控制台代码页")
+        self.manage("install")
+        script = self.external_directory / "check-codepage.cmd"
+        script.write_text(
+            "\n".join((
+                "@echo off",
+                "setlocal EnableDelayedExpansion",
+                'for /f "tokens=2 delims=:" %%A in (\'chcp 2^>nul\') do set "ORIGINAL=%%A"',
+                'set "ORIGINAL=%ORIGINAL: =%"',
+                "chcp 437 >nul",
+                'call "%FORTUNE_TEST_LAUNCHER%" --version >nul',
+                "set \"RESULT=%errorlevel%\"",
+                'for /f "tokens=2 delims=:" %%A in (\'chcp 2^>nul\') do set "AFTER=%%A"',
+                'set "AFTER=%AFTER: =%"',
+                "chcp %ORIGINAL% >nul",
+                "echo %AFTER%",
+                "exit /b %RESULT%",
+            )) + "\n",
+            encoding="ascii",
+        )
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(script)],
+            env=dict(
+                self.env,
+                FORTUNE_TEST_LAUNCHER=str(
+                    self.installation / "bin/daily-fortune.cmd"
+                ),
+            ),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "437")
+        self.manage("uninstall")
+
     def test_failed_install_leaves_no_prefix_or_lock(self):
         source = self.external_directory / "缺失源码"
         shutil.copytree(ROOT / "daily_fortune", source / "daily_fortune",

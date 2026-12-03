@@ -184,16 +184,23 @@ def launcher_bytes(prefix):
         batch_python = python.replace("%", "%%")
         launcher = (
             '@echo off\r\n'
-            'chcp 65001 >nul 2>&1\r\n'
             'setlocal DisableDelayedExpansion\r\n'
+            'set "DAILY_FORTUNE_CODEPAGE="\r\n'
+            'for /f "tokens=2 delims=:" %%A in (\'chcp 2^>nul\') do set "DAILY_FORTUNE_CODEPAGE=%%A"\r\n'
+            'if defined DAILY_FORTUNE_CODEPAGE set "DAILY_FORTUNE_CODEPAGE=%DAILY_FORTUNE_CODEPAGE: =%"\r\n'
+            'chcp 65001 >nul 2>&1\r\n'
             'set NoDefaultCurrentDirectoryInExePath=1\r\n'
             'set "DAILY_FORTUNE_HOME=%~dp0..\\state"\r\n'
-            f'if not exist "{batch_python}" (\r\n'
-            '  echo Daily Fortune: the installed Python is unavailable. Run update.ps1. 1>&2\r\n'
-            '  exit /b 1\r\n'
-            ')\r\n'
+            f'if exist "{batch_python}" goto run-python\r\n'
+            'echo Daily Fortune: the installed Python is unavailable. Run update.ps1. 1>&2\r\n'
+            'set "DAILY_FORTUNE_EXIT=1"\r\n'
+            'goto restore-codepage\r\n'
+            ':run-python\r\n'
             f'"{batch_python}" -I -B "%~dp0..\\app\\main.py" %*\r\n'
-            'exit /b %errorlevel%\r\n'
+            'set "DAILY_FORTUNE_EXIT=%errorlevel%"\r\n'
+            ':restore-codepage\r\n'
+            'if defined DAILY_FORTUNE_CODEPAGE chcp %DAILY_FORTUNE_CODEPAGE% >nul 2>&1\r\n'
+            'endlocal & exit /b %DAILY_FORTUNE_EXIT%\r\n'
         )
         return launcher.encode("utf-8")
     python = _launcher_python()

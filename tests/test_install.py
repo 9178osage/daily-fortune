@@ -511,10 +511,17 @@ raise SystemExit(manage_install.main())
                 patch.dict(os.environ, {"PYTHON": str(python)}):
             launcher = manage_install.launcher_bytes(self.prefix).decode("utf-8")
         escaped = str(python).replace("%", "%%")
-        self.assertIn(f'if not exist "{escaped}"', launcher)
+        self.assertIn(f'if exist "{escaped}" goto run-python', launcher)
         self.assertIn(f'"{escaped}" -I -B', launcher)
         self.assertEqual(launcher.count(" -I -B "), 1)
         self.assertNotIn("sys.version_info", launcher)
+        self.assertLess(
+            launcher.index("setlocal DisableDelayedExpansion"),
+            launcher.index("chcp 65001"),
+        )
+        self.assertIn('for /f "tokens=2 delims=:" %%A in (\'chcp 2^>nul\')', launcher)
+        self.assertIn("chcp %DAILY_FORTUNE_CODEPAGE%", launcher)
+        self.assertIn("endlocal & exit /b %DAILY_FORTUNE_EXIT%", launcher)
 
     def test_empty_prefix_argument_never_uses_current_directory(self):
         result = subprocess.run(

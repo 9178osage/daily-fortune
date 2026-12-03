@@ -50,7 +50,7 @@ def _prune_old_markers(directory, day):
             )
         )
         if marker_day < cutoff and stat.S_ISREG(info.st_mode) and not reparse:
-            path.unlink()
+            path.unlink(missing_ok=True)
             removed = True
     return removed
 

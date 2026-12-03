@@ -21,30 +21,35 @@ jobs:
     if: >-
       github.repository == '9178osage/daily-fortune' &&
       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
-      (github.event_name != 'delete' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+      (github.event_name != 'delete' || github.event.ref == 'main' || github.event.ref_type == 'tag')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Push branches and tags to GitLab
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          test -n "$GH_TOKEN"
           test -n "$GITLAB_TOKEN"
           askpass="$RUNNER_TEMP/gitlab-askpass.sh"
           trap 'rm -f "$askpass"' EXIT
           cat > "$askpass" <<'EOF'
           #!/bin/sh
           case "$1" in
-            *Username*) printf '%s\n' oauth2 ;;
-            *Password*) printf '%s\n' "$GITLAB_TOKEN" ;;
+            *Username*) printf '%s\n' "$GIT_USERNAME" ;;
+            *Password*) printf '%s\n' "$GIT_PASSWORD" ;;
             *) exit 1 ;;
           esac
           EOF
           chmod 700 "$askpass"
-          git clone --bare "https://github.com/${GITHUB_REPOSITORY}.git" repo.git
+          GIT_USERNAME=x-access-token GIT_PASSWORD="$GH_TOKEN" \
+            GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git clone --bare "https://github.com/${GITHUB_REPOSITORY}.git" repo.git
           cd repo.git
-          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+          GIT_USERNAME=oauth2 GIT_PASSWORD="$GITLAB_TOKEN" \
+            GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
             git push --prune "https://gitlab.com/personal-projects7420146/${REPO_NAME}.git" \
             '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'

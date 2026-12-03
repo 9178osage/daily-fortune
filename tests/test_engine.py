@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import date, timedelta
 
 from daily_fortune import ALGORITHM_VERSION
+from daily_fortune.compact import summarize
 from daily_fortune.content import ACTIONS, CAUTIONS, DOMAIN_TEXT, DOMAINS, THEMES
 from daily_fortune.engine import Stream, band, digest, generate, grade_for, rotation
 
@@ -93,6 +94,14 @@ class EngineTests(unittest.TestCase):
 
     def test_anonymous_users_differ(self):
         self.assertNotEqual(generate(DAY, USER), generate(DAY, "f" * 32))
+
+    def test_compact_grade_matches_full_report_over_years(self):
+        for i in range(1096):
+            day = DAY + timedelta(days=i)
+            compact = summarize(day, USER)
+            full = generate(day, USER)
+            with self.subTest(day=day):
+                self.assertEqual(compact.comment.partition("。")[0], full.grade)
 
     def test_dates_at_supported_extremes(self):
         self.assertEqual(generate(date.min, USER).day, date.min)

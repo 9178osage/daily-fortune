@@ -22,13 +22,22 @@ from .render import render, render_compact, wrap
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        self.print_usage(sys.stderr)
-        self.exit(2, "今日运势：参数错误：%s\n使用 --help 查看帮助。\n" % message)
+        try:
+            self.print_usage(sys.stderr)
+            self.exit(2, "今日运势：参数错误：%s\n使用 --help 查看帮助。\n" % message)
+        except (OSError, UnicodeError) as exc:
+            if _stream_pipe_closed(exc, sys.stderr):
+                _silence_stream("stderr")
+                raise SystemExit(2)
+            raise
 
     def exit(self, status=0, message=None):
         # Help and version can leave stdout buffered when argparse exits.
         sys.stdout.flush()
-        super().exit(status, message)
+        if message:
+            self._print_message(message, sys.stderr)
+            sys.stderr.flush()
+        raise SystemExit(status)
 
 
 def parse_date(value):
@@ -40,16 +49,42 @@ def parse_date(value):
         raise argparse.ArgumentTypeError("日期应为有效的 YYYY-MM-DD，例如 2026-11-08。") from exc
 
 
-def _output_pipe_closed(error):
+def _stream_pipe_closed(error, stream):
     if isinstance(error, BrokenPipeError):
         return True
     if sys.platform == "win32" and isinstance(error, OSError) and error.errno == errno.EINVAL:
         # Older Windows Python can expose a closed pipe as EINVAL.
         try:
-            return stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+            return stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
         except OSError:
             pass
     return False
+
+
+def _silence_stream(name):
+    stream = getattr(sys, name)
+    try:
+        fd = stream.fileno()
+        replacement = os.open(os.devnull, os.O_WRONLY)
+    except (AttributeError, OSError, ValueError):
+        with suppress(OSError):
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
+        return
+    try:
+        os.dup2(replacement, fd)
+    finally:
+        os.close(replacement)
+
+
+def _report_error(message, status):
+    try:
+        print(message, file=sys.stderr)
+        sys.stderr.flush()
+    except (OSError, UnicodeError) as exc:
+        if not _stream_pipe_closed(exc, sys.stderr):
+            raise
+        _silence_stream("stderr")
+    return status
 
 
 def main(argv=None):
@@ -96,14 +131,16 @@ def main(argv=None):
                     sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
                 show_followups(day, identity, width, color=color, emoji=emoji)
         return 0
+    except KeyboardInterrupt:
+        return 130
     except (IdentityError, DrawMemoryError) as exc:
-        print("今日运势：%s" % exc, file=sys.stderr)
-        return 1
+        return _report_error("今日运势：%s" % exc, 1)
     except (OSError, UnicodeError) as exc:
-        if _output_pipe_closed(exc):
+        if _stream_pipe_closed(exc, sys.stdout):
             # Prevent the interpreter's final stdout flush from emitting a traceback.
-            with suppress(OSError):
-                sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+            _silence_stream("stdout")
             return 0
-        print("今日运势：无法输出报告：%s" % exc, file=sys.stderr)
-        return 1
+        if _stream_pipe_closed(exc, sys.stderr):
+            _silence_stream("stderr")
+            return 1
+        return _report_error("今日运势：无法输出报告：%s" % exc, 1)

@@ -8,23 +8,25 @@ param(
 $manager = Join-Path $PSScriptRoot 'manage_install.py'
 $arguments = @('-I', '-B', $manager, $Action)
 if ($PSBoundParameters.ContainsKey('Prefix')) {
-    $arguments += @('--prefix', $Prefix)
+    $normalizedPrefix = $Prefix
+    if ($normalizedPrefix -notmatch '^[A-Za-z]:[\\/]*$') {
+        $normalizedPrefix = $normalizedPrefix.TrimEnd([char[]]@('\', '/'))
+    }
+    $arguments += @('--prefix', $normalizedPrefix)
 }
 
 $versionCheck = 'import sys; raise SystemExit(not sys.version_info >= (3, 11))'
 foreach ($name in @('python.exe', 'py.exe')) {
-    $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $command) {
-        continue
-    }
-    $options = @()
-    if ($name -eq 'py.exe') {
-        $options += '-3'
-    }
-    & $command.Source @options -I -B -c $versionCheck *> $null
-    if ($LASTEXITCODE -eq 0) {
-        & $command.Source @options @arguments
-        exit $LASTEXITCODE
+    foreach ($command in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        $options = @()
+        if ($name -eq 'py.exe') {
+            $options += '-3'
+        }
+        & $command.Source @options -I -B -c $versionCheck *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & $command.Source @options @arguments
+            exit $LASTEXITCODE
+        }
     }
 }
 

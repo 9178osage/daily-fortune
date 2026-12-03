@@ -95,7 +95,7 @@ def load_identity(directory=None):
             if os.name != "nt" and stat.S_IMODE(os.fstat(stream.fileno()).st_mode) & 0o077:
                 raise IdentityError("匿名标识权限过宽，请将其设置为仅当前用户可访问（0600）。")
             value = stream.read(100)
-        if not re.fullmatch(rb"[0-9a-f]{32}\n?", value):
+        if not re.fullmatch(rb"[0-9a-f]{32}(?:\r?\n)?", value):
             raise IdentityError("匿名标识文件格式异常；请保留原文件并检查，程序不会自动重置它。")
         return value.decode("ascii").strip()
     except OSError as exc:

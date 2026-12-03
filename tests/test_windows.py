@@ -1,6 +1,9 @@
 """Exercise the documented Windows PowerShell and cmd entry points."""
 
 import os
+import hashlib
+import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -127,7 +130,9 @@ raise SystemExit(manage_install.main())
 
         self.manage("update")
         self.assertIn(__version__, self.run_launcher("--version"))
-        self.assertIn("sys.version_info >= (3, 11)", launcher.read_text(encoding="ascii"))
+        launcher_text = launcher.read_text(encoding="utf-8")
+        self.assertIn(str(Path(sys.executable).absolute()), launcher_text)
+        self.assertNotIn("sys.version_info", launcher_text)
         self.assertEqual(identity.read_bytes(), original_identity)
         self.assertEqual(self.run_launcher(*PREVIEW_ARGS), source_preview)
         self.assertIn("同日诸元未变", self.run_launcher())
@@ -187,11 +192,76 @@ raise SystemExit(manage_install.main())
 
     def test_custom_prefix_uses_its_own_state(self):
         self.installation = self.external_directory / "自定义 安装"
-        self.manage("install", "-Prefix", self.installation)
+        self.manage("install", "-Prefix", str(self.installation) + "\\")
         self.assertIn("符卡：", self.run_launcher(*PREVIEW_ARGS))
         self.assertTrue((self.installation / "state" / "user-id").is_file())
         self.assertFalse((self.local_data / "daily-fortune").exists())
         self.manage("uninstall", "-Prefix", self.installation)
+
+    def test_failed_install_leaves_no_prefix_or_lock(self):
+        source = self.external_directory / "缺失源码"
+        shutil.copytree(ROOT / "daily_fortune", source / "daily_fortune",
+                        ignore=shutil.ignore_patterns("cli.py", "__pycache__"))
+        shutil.copy2(ROOT / "main.py", source / "main.py")
+        manager = source / "scripts"
+        manager.mkdir()
+        shutil.copy2(ROOT / "scripts/manage_install.py", manager / "manage_install.py")
+        shutil.copy2(ROOT / "scripts/manage_install.ps1", manager / "manage_install.ps1")
+        shutil.copy2(ROOT / "install.ps1", source / "install.ps1")
+        self.manage("install", source_directory=source, expected_exit=1)
+        self.assertFalse(self.installation.exists())
+
+    def test_modified_program_refuses_uninstall(self):
+        self.manage("install")
+        main = self.installation / "app/main.py"
+        main.write_bytes(main.read_bytes() + b"\n# modified\n")
+        self.manage("uninstall", expected_exit=1)
+        self.assertTrue(main.exists())
+
+    def test_manifest_path_traversal_and_corruption_are_rejected(self):
+        self.manage("install")
+        outside = self.installation.parent / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        receipt_path = self.installation / "receipt.json"
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["files"]["../outside.txt"] = hashlib.sha256(outside.read_bytes()).hexdigest()
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.manage("uninstall", expected_exit=1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+        receipt_path.write_text("{", encoding="utf-8")
+        self.manage("update", expected_exit=1)
+        self.assertTrue(receipt_path.exists())
+
+    def test_unknown_file_and_directory_survive_uninstall_refusal(self):
+        self.manage("install")
+        unknown_file = self.installation / "app/personal.txt"
+        unknown_dir = self.installation / "app/extra"
+        unknown_file.write_text("keep", encoding="utf-8")
+        unknown_dir.mkdir()
+        self.manage("uninstall", expected_exit=1)
+        self.assertEqual(unknown_file.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(unknown_dir.is_dir())
+
+    def test_junction_inside_installation_is_rejected(self):
+        self.manage("install")
+        outside = self.external_directory / "outside"
+        outside.mkdir()
+        junction = self.installation / "app/junction"
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            self.skipTest(result.stderr or result.stdout)
+        self.manage("uninstall", expected_exit=1)
+        self.assertTrue(junction.exists())
+        subprocess.run(["cmd.exe", "/d", "/c", "rmdir", str(junction)], check=True)
+
+    def test_powershell_installer_searches_all_python_candidates(self):
+        script = (ROOT / "scripts/manage_install.ps1").read_text(encoding="utf-8")
+        self.assertIn("Get-Command $name -CommandType Application -All", script)
+        self.assertNotIn("Select-Object -First 1", script)
 
     def test_console_mode_restore_failure_is_reported(self):
         from daily_fortune import _windows

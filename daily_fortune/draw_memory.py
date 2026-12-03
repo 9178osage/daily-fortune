@@ -1,6 +1,8 @@
 """Remember successful daily draws across processes and restarts."""
 
+import re
 from contextlib import contextmanager
+from datetime import date, timedelta
 import os
 import stat
 import sys
@@ -19,6 +21,38 @@ else:
 
 class DrawMemoryError(Exception):
     pass
+
+
+DRAW_HISTORY_DAYS = 400
+DRAW_MARKER = re.compile(r"drawn-([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
+
+
+def _prune_old_markers(directory, day):
+    try:
+        cutoff = day - timedelta(days=DRAW_HISTORY_DAYS)
+    except OverflowError:
+        cutoff = date.min
+    removed = False
+    for path in directory.iterdir():
+        match = DRAW_MARKER.fullmatch(path.name)
+        if not match:
+            continue
+        try:
+            marker_day = date.fromisoformat(match.group(1))
+            info = path.lstat()
+        except (OSError, ValueError):
+            continue
+        reparse = (
+            os.name == "nt"
+            and bool(
+                getattr(info, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            )
+        )
+        if marker_day < cutoff and stat.S_ISREG(info.st_mode) and not reparse:
+            path.unlink()
+            removed = True
+    return removed
 
 
 @contextmanager
@@ -76,6 +110,13 @@ def daily_draw(directory, day):
                 raise DrawMemoryError("今日抽签记录格式异常。")
 
             first_draw = not flag
+            if first_draw:
+                try:
+                    pruned = _prune_old_markers(directory, day)
+                    if pruned:
+                        sync_directory(directory)
+                except OSError as exc:
+                    raise DrawMemoryError(f"无法清理过期抽签记录（{exc.strerror or exc}）。") from exc
             yield first_draw
 
             # An empty file left after interrupted output still counts as undrawn.

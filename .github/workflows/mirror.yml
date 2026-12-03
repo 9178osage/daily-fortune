@@ -2,6 +2,10 @@ name: Mirror to GitLab
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "**"
   delete:
   workflow_dispatch:
 
@@ -14,16 +18,33 @@ concurrency:
 
 jobs:
   mirror:
+    if: >-
+      github.repository == '9178osage/daily-fortune' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'delete' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Push branches and tags to GitLab
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
-          git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo.git
+          test -n "$GITLAB_TOKEN"
+          askpass="$RUNNER_TEMP/gitlab-askpass.sh"
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' oauth2 ;;
+            *Password*) printf '%s\n' "$GITLAB_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+          git clone --bare "https://github.com/${GITHUB_REPOSITORY}.git" repo.git
           cd repo.git
-          git push --prune "https://oauth2:${GITLAB_TOKEN}@gitlab.com/personal-projects7420146/${REPO_NAME}.git" \
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git push --prune "https://gitlab.com/personal-projects7420146/${REPO_NAME}.git" \
             '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'

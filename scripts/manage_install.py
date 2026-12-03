@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 from typing import Optional
 import uuid
+from ctypes import wintypes
 
 WINDOWS = sys.platform == "win32"
 if sys.platform == "win32":
@@ -109,7 +110,11 @@ def write_new(path, content, mode, *, sync=False):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags, mode)
-    created = os.fstat(fd)
+    try:
+        created = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
@@ -128,6 +133,8 @@ def write_new(path, content, mode, *, sync=False):
 def prefix_path(value):
     # Canonicalize the user-chosen root once; receipt paths stay strictly relative.
     raw = os.fspath(value)
+    if not raw.strip():
+        raise InstallError("安装根目录不能为空。")
     if raw.startswith("~") and raw != "~" and not raw.startswith(("~/", "~\\")):
         raise InstallError("无法解析安装根目录：不支持指定其他用户的主目录。")
     try:
@@ -173,40 +180,45 @@ def receipt_bytes(files):
 
 def launcher_bytes(prefix):
     if WINDOWS:
-        # ASCII source and a relative path preserve Unicode and spaces in the
-        # installation path at any cmd.exe code page.
+        python = _launcher_python()
+        batch_python = python.replace("%", "%%")
         launcher = (
             '@echo off\r\n'
+            'chcp 65001 >nul 2>&1\r\n'
             'setlocal DisableDelayedExpansion\r\n'
             'set NoDefaultCurrentDirectoryInExePath=1\r\n'
             'set "DAILY_FORTUNE_HOME=%~dp0..\\state"\r\n'
-            'python.exe -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 11))" >nul 2>&1\r\n'
-            'if not errorlevel 1 goto use-python\r\n'
-            'py.exe -3 -I -B -c "import sys; raise SystemExit(not sys.version_info >= (3, 11))" >nul 2>&1\r\n'
-            'if not errorlevel 1 goto use-py\r\n'
-            'echo Daily Fortune requires Python 3.11 or newer. 1>&2\r\n'
-            'exit /b 1\r\n'
-            ':use-python\r\n'
-            'python.exe -I -B "%~dp0..\\app\\main.py" %*\r\n'
-            'exit /b %errorlevel%\r\n'
-            ':use-py\r\n'
-            'py.exe -3 -I -B "%~dp0..\\app\\main.py" %*\r\n'
+            f'if not exist "{batch_python}" (\r\n'
+            '  echo Daily Fortune: the installed Python is unavailable. Run update.ps1. 1>&2\r\n'
+            '  exit /b 1\r\n'
+            ')\r\n'
+            f'"{batch_python}" -I -B "%~dp0..\\app\\main.py" %*\r\n'
             'exit /b %errorlevel%\r\n'
         )
-        return launcher.encode("ascii")
-    python = str(Path(sys.executable).resolve())
+        return launcher.encode("utf-8")
+    python = _launcher_python()
     launcher = (
         "#!/bin/sh\n"
         "# Installed by Daily Fortune; user data is kept on uninstall.\n"
         "export DAILY_FORTUNE_HOME={}\n"
         "if [ ! -x {} ]; then\n"
-        "  printf '%s\\n' '今日运势：原 Python 解释器已不可用，请重新安装程序。' >&2\n"
+        "  printf '%s\\n' '今日运势：原 Python 解释器已不可用；请运行 PYTHON=/新路径/python3 ./update.sh 修复。' >&2\n"
         "  exit 1\n"
         "fi\n"
         "exec {} -I -B {} \"$@\"\n"
     ).format(shlex.quote(str(prefix / STATE)), shlex.quote(python),
              shlex.quote(python), shlex.quote(str(prefix / APP / "main.py")))
     return launcher.encode("utf-8")
+
+
+def _launcher_python():
+    candidate = os.environ.get("PYTHON") or sys.executable
+    if not os.path.isabs(candidate):
+        resolved = shutil.which(candidate)
+        if not resolved:
+            raise InstallError("无法确定 Python 解释器绝对路径：{}".format(candidate))
+        candidate = resolved
+    return os.path.abspath(candidate)
 
 
 def check_install_target(prefix):
@@ -265,7 +277,14 @@ def install(prefix):
         print("  $env:Path = {} + ';' + $env:Path".format(powershell_quote(prefix / "bin")))
         print("卸载：在源码目录执行 .\\uninstall.ps1 -Prefix {}（保留用户标识）。".format(powershell_quote(prefix)))
         return
-    path_entries = [str(Path(item).expanduser().resolve()) for item in os.environ.get("PATH", "").split(os.pathsep) if item]
+    path_entries = []
+    for item in os.environ.get("PATH", "").split(os.pathsep):
+        if not item:
+            continue
+        try:
+            path_entries.append(str(Path(item).expanduser().resolve()))
+        except (OSError, RuntimeError):
+            continue
     if str(prefix / "bin") not in path_entries:
         print("该目录尚未加入 PATH。当前终端执行：")
         print("  export PATH={}:\"$PATH\"".format(shlex.quote(str(prefix / "bin"))))
@@ -327,9 +346,8 @@ def installation_lock(prefix):
         if not base.is_dir():
             raise InstallError("没有找到安装目录，请先执行 {}：{}".format(INSTALL_SCRIPT, base))
         lock = base / LOCK_NAME
-        if exists(lock) and not regular(lock):
-            raise InstallError("安装锁不是普通文件：{}".format(lock))
-        with lock.open("a+b") as stream:
+        fd = _open_windows_install_lock(lock)
+        with os.fdopen(fd, "a+b") as stream:
             stream.seek(0)
             # Windows accepts locking a byte beyond EOF. Closing the handle
             # releases the lock and leaves the inode for the next process.
@@ -346,6 +364,48 @@ def installation_lock(prefix):
         yield
     finally:
         os.close(fd)
+
+
+def _open_windows_install_lock(path):
+    if not WINDOWS:
+        raise InstallError("Windows 安装锁只能在 Windows 上打开。")
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    invalid = wintypes.HANDLE(-1).value
+    access = 0x80000000 | 0x40000000
+    share = 0x1 | 0x2
+    flags = 0x00200000
+    handle = create_file(str(path), access, share, None, 4, flags, None)
+    if handle == invalid:
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
+    try:
+        fd = getattr(msvcrt, "open_osfhandle")(  # type: ignore[name-defined]
+            handle,
+            getattr(os, "O_BINARY") | getattr(os, "O_NOINHERIT") | os.O_RDWR,
+        )
+    except BaseException:
+        close_handle(handle)
+        raise
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        ):
+            raise InstallError("安装锁必须是普通文件，且不能是重解析点：{}".format(path))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def check_removable(path):
@@ -594,14 +654,9 @@ def update(prefix):
     launcher_key = LAUNCHER.as_posix()
     launcher_hash = old_files[launcher_key]
     replacement = None
-    if WINDOWS:
-        candidate = launcher_bytes(prefix)
-        if digest(candidate) != launcher_hash:
-            replacement = candidate
-    elif os.environ.get("PYTHON"):
-        candidate = launcher_bytes(prefix)
-        if digest(candidate) != launcher_hash:
-            replacement = candidate
+    candidate = launcher_bytes(prefix)
+    if digest(candidate) != launcher_hash:
+        replacement = candidate
     if replacement is None:
         verify_command([str(launcher), "--version"])
     else:
@@ -662,6 +717,9 @@ def main():
     parser.add_argument("--prefix", help="安装根目录（默认 {}）".format(location))
     args = parser.parse_args()
     label, action = actions[args.action]
+    prefix = None
+    created_prefix = False
+    lock_existed = True
     try:
         prefix = prefix_path(args.prefix if args.prefix is not None else default_prefix())
         if prefix == prefix.parent:
@@ -671,18 +729,40 @@ def main():
             # A conflict in an unrelated directory must not create an install lock.
             if not (pending and regular(prefix / LOCK_NAME)):
                 check_install_target(prefix)
-            prefix.mkdir(parents=True, exist_ok=True)
+            prefix_existed = exists(prefix)
+            lock_existed = exists(prefix / LOCK_NAME)
+            try:
+                prefix.mkdir(parents=True)
+            except FileExistsError:
+                pass
+            else:
+                created_prefix = not prefix_existed
         with installation_lock(prefix):
             if recover_change(prefix):
                 print("已恢复上次未完成的安装变更。")
             action(prefix)
     except (OSError, InstallError) as error:
+        if action is install and WINDOWS and prefix is not None:
+            _cleanup_failed_windows_install(prefix, created_prefix, lock_existed)
         print("{}失败：{}".format(label, error), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if action is install and WINDOWS and prefix is not None:
+            _cleanup_failed_windows_install(prefix, created_prefix, lock_existed)
         print("{}已中断。".format(label), file=sys.stderr)
         return 130
     return 0
+
+
+def _cleanup_failed_windows_install(prefix, created_prefix, lock_existed):
+    if not lock_existed:
+        lock = prefix / LOCK_NAME
+        if regular(lock):
+            with suppress(OSError):
+                lock.unlink()
+    if created_prefix:
+        with suppress(OSError):
+            prefix.rmdir()
 
 
 if __name__ == "__main__":

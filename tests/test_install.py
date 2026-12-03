@@ -141,12 +141,13 @@ raise SystemExit(manage_install.main())
         )
         self.assertNotEqual(expected.strip(), "今日运势 1.5.0")
         self.assertEqual(self.run_installed("--version"), expected)
-        self.assertEqual((self.launcher.stat().st_ino, self.launcher.read_bytes()), old_launcher)
+        self.assertNotEqual((self.launcher.stat().st_ino, self.launcher.read_bytes()), old_launcher)
         self.assertEqual((state / "user-id").read_bytes(), old_identity)
         self.assertEqual(marker.read_bytes(), b"1")
         (backup,) = self.base.parent.glob("daily-fortune-backup-*")
         self.assertEqual((backup / "receipt.json").read_bytes(), old_receipt)
         self.assertEqual((backup / "app/daily_fortune/__init__.py").read_bytes(), old_package.read_bytes())
+        self.assertEqual((backup / "bin/今日运势").read_bytes(), old_launcher[1])
         self.manage("update")  # A retry with identical content keeps just one backup.
         self.assertEqual(list(self.base.parent.glob("daily-fortune-backup-*")), [backup])
         self.manage("uninstall")
@@ -176,7 +177,7 @@ raise SystemExit(manage_install.main())
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_update_recovers_after_process_termination(self):
-        for move in (2, 5):
+        for move in (2, 7):
             with self.subTest(move=move):
                 self.prefix = self.root / f"interrupted-{move}"
                 self.install_previous_release()
@@ -203,22 +204,14 @@ raise SystemExit(manage_install.main())
         old_python = self.root / "old-python"
         old_python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
         old_python.chmod(0o755)
-        launcher_bytes = manage_install.launcher_bytes
-
-        def bind_old_python(prefix):
-            with patch.object(sys, "executable", str(old_python)):
-                return launcher_bytes(prefix)
-
-        with patch.object(manage_install, "launcher_bytes", side_effect=bind_old_python), \
-                patch.dict(os.environ, self.env, clear=True), redirect_stdout(io.StringIO()):
+        with patch.dict(os.environ, dict(self.env, PYTHON=str(old_python)), clear=True), \
+                redirect_stdout(io.StringIO()):
             manage_install.install(self.prefix.resolve())
         old_launcher = self.launcher.read_bytes()
-        self.assertIn(str(old_python.resolve()), old_launcher.decode())
+        self.assertIn(str(old_python), old_launcher.decode())
         self.run_installed("--plain")
         old_python.rename(self.root / "moved-python")
-        result = self.manage("update", success=False, env=dict(self.env, PYTHON=""))
-        self.assertIn("原 Python 解释器已不可用", result.stderr)
-        result = self.manage("update")
+        result = self.manage("update", env=dict(self.env, PYTHON=""))
         self.assertIn("更新完成", result.stdout)
         self.assertNotEqual(self.launcher.read_bytes(), old_launcher)
         (backup,) = self.base.parent.glob("daily-fortune-backup-*")
@@ -485,6 +478,80 @@ raise SystemExit(manage_install.main())
                 manage_install.default_prefix()
         with self.assertRaisesRegex(manage_install.InstallError, "无法解析安装根目录"):
             manage_install.prefix_path("~daily-fortune-user-that-does-not-exist/install")
+        for invalid in ("", " ", "\t\n"):
+            with self.subTest(invalid=invalid), \
+                    self.assertRaisesRegex(manage_install.InstallError, "不能为空"):
+                manage_install.prefix_path(invalid)
+
+    def test_invalid_path_entry_does_not_break_successful_install(self):
+        env = dict(
+            self.env,
+            PATH=os.pathsep.join((
+                "/usr/bin",
+                "/bin",
+                "~daily-fortune-user-that-does-not-exist/bin",
+            )),
+        )
+        result = self.manage("install", env=env)
+        self.assertIn("安装完成", result.stdout)
+        self.assertIn("今日运势", self.run_installed("--version"))
+        self.manage("uninstall", env=env)
+
+    def test_launcher_preserves_selected_symlink_path(self):
+        python_link = self.root / "selected-python"
+        python_link.symlink_to(sys.executable)
+        with patch.dict(os.environ, {"PYTHON": str(python_link)}):
+            launcher = manage_install.launcher_bytes(self.prefix).decode("utf-8")
+        self.assertIn(str(python_link), launcher)
+        self.assertNotIn(str(python_link.resolve()), launcher)
+
+    def test_windows_launcher_runs_bound_python_once(self):
+        python = self.root / "Python 3.11 & 100%.exe"
+        with patch.object(manage_install, "WINDOWS", True), \
+                patch.dict(os.environ, {"PYTHON": str(python)}):
+            launcher = manage_install.launcher_bytes(self.prefix).decode("utf-8")
+        escaped = str(python).replace("%", "%%")
+        self.assertIn(f'if not exist "{escaped}"', launcher)
+        self.assertIn(f'"{escaped}" -I -B', launcher)
+        self.assertEqual(launcher.count(" -I -B "), 1)
+        self.assertNotIn("sys.version_info", launcher)
+
+    def test_empty_prefix_argument_never_uses_current_directory(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(MANAGER), "install", "--prefix", ""],
+            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("不能为空", result.stderr)
+        self.assertFalse((self.root / "bin").exists())
+        self.assertFalse((self.root / "share").exists())
+
+    def test_write_new_closes_handle_if_fstat_fails(self):
+        target = self.root / "partial"
+        handles = []
+        original_open = os.open
+
+        def track_open(*args, **kwargs):
+            fd = original_open(*args, **kwargs)
+            handles.append(fd)
+            return fd
+
+        with patch.object(manage_install.os, "open", side_effect=track_open), \
+                patch.object(manage_install.os, "fstat", side_effect=OSError("fstat failed")):
+            with self.assertRaisesRegex(OSError, "fstat failed"):
+                manage_install.write_new(target, b"data", 0o600)
+        self.assertEqual(len(handles), 1)
+        with self.assertRaises(OSError):
+            os.fstat(handles[0])
+        target.unlink()
+
+    def test_failed_windows_install_cleanup_helpers(self):
+        prefix = self.root / "failed-windows"
+        prefix.mkdir()
+        lock = prefix / manage_install.LOCK_NAME
+        lock.write_bytes(b"")
+        manage_install._cleanup_failed_windows_install(prefix, True, False)
+        self.assertFalse(prefix.exists())
 
     def test_missing_python_has_clear_shell_diagnostic(self):
         env = dict(self.env, PYTHON=str(self.root / "missing-python"))

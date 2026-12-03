@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from datetime import timedelta
 from typing import Optional, TYPE_CHECKING
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -22,10 +23,11 @@ if TYPE_CHECKING:
     import termios
     import time
 
-from daily_fortune.draw_memory import DrawMemoryError, daily_draw
+from daily_fortune.compact import summarize
+from daily_fortune.draw_memory import DRAW_HISTORY_DAYS, DrawMemoryError, daily_draw
 from daily_fortune.engine import generate
 from daily_fortune.identity import IdentityError, load_identity, state_directory
-from daily_fortune.render import clusters, display_width, render, wrap
+from daily_fortune.render import clusters, display_width, render, render_compact, wrap
 
 ROOT = Path(__file__).resolve().parents[1]
 USER = "0123456789abcdef0123456789abcdef"
@@ -95,6 +97,20 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(process.returncode, 0)
                 self.assertEqual(process.stderr, b"")
         self.assertIn("符卡：", self.run_cli().stdout)
+
+    def test_closed_error_pipe_uses_argument_exit_status(self):
+        for args in (("--unknown",), ("--date", "2026-02-30")):
+            with self.subTest(args=args):
+                read_fd, write_fd = os.pipe()
+                os.close(read_fd)
+                try:
+                    process = subprocess.run(
+                        [sys.executable, "-I", "-B", str(ROOT / "main.py"), *args],
+                        env=self.env, stdout=subprocess.PIPE, stderr=write_fd, timeout=10,
+                    )
+                finally:
+                    os.close(write_fd)
+                self.assertEqual(process.returncode, 2)
 
     def test_daily_draw_memory(self):
         first_zone = "Pacific/Kiritimati"
@@ -331,6 +347,42 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_identity_accepts_crlf_without_rewriting(self):
+        self.state.mkdir(parents=True)
+        key = self.state / "user-id"
+        original = (USER + "\r\n").encode("ascii")
+        key.write_bytes(original)
+        key.chmod(0o600)
+        self.assertEqual(load_identity(self.state), USER)
+        self.assertEqual(key.read_bytes(), original)
+
+    def test_keyboard_interrupt_returns_130_without_traceback(self):
+        from daily_fortune.cli import main
+
+        with patch("daily_fortune.cli.state_directory", side_effect=KeyboardInterrupt), \
+                patch.dict(os.environ, self.env):
+            self.assertEqual(main(["--plain"]), 130)
+
+    def test_old_draw_markers_are_bounded(self):
+        self.state.mkdir(mode=0o700)
+        today = date(2026, 11, 8)
+        old = today - timedelta(days=DRAW_HISTORY_DAYS + 1)
+        old_marker = self.state / f"drawn-{old.isoformat()}"
+        old_marker.write_bytes(b"1")
+        recent = today - timedelta(days=DRAW_HISTORY_DAYS - 1)
+        recent_marker = self.state / f"drawn-{recent.isoformat()}"
+        recent_marker.write_bytes(b"1")
+        unrelated = self.state / "drawn-not-a-date"
+        unrelated.write_bytes(b"keep")
+
+        with daily_draw(self.state, today):
+            pass
+
+        self.assertFalse(old_marker.exists())
+        self.assertTrue(recent_marker.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue((self.state / f"drawn-{today.isoformat()}").exists())
+
     def test_state_directory_rejects_relative_or_unresolvable_paths(self):
         for setting in ("relative-state", "~daily-fortune-user-that-does-not-exist/state"):
             with self.subTest(setting=setting):
@@ -429,13 +481,20 @@ class LayoutTests(unittest.TestCase):
 
     def test_windows_from_very_narrow_to_wide(self):
         report = generate(date(2026, 11, 8), USER)
+        compact = summarize(date(2026, 11, 8), USER)
         for width in (2, 8, 12, 20, 31, 32, 40, 60, 80, 120):
             for plain in (False, True):
-                result = render(report, width=width, color=True, emoji=True, plain=plain)
-                self.assertTrue(all(display_width(line) <= min(width, 78) for line in result.splitlines()),
-                                (width, plain))
+                results = (
+                    render(report, width=width, color=True, emoji=True, plain=plain),
+                    render_compact(compact, width=width, color=True, plain=plain),
+                )
+                for result in results:
+                    self.assertTrue(
+                        all(display_width(line) <= min(width, 78) for line in result.splitlines()),
+                        (width, plain),
+                    )
                 if plain:
-                    self.assertNotIn("\x1b", result)
+                    self.assertTrue(all("\x1b" not in result for result in results))
 
 
 if __name__ == "__main__":

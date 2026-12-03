@@ -1,9 +1,9 @@
 """A short fortune card based on the same daily domain ratings."""
 
-from bisect import bisect_right
+from bisect import bisect_left
 from dataclasses import dataclass
 
-from .engine import Stream, daily_ratings, rotation
+from .engine import Stream, daily_ratings, grade_for, rotation
 
 OPENING_FACES = ("(~▽~)", "(≧▽≦)", "(*´▽｀*)", "(｡･ω･｡)", "(ﾉ◕ヮ◕)ﾉ", "(^・ω・^)")
 REMINDER_FACES = ("(｀△´)", "(¬_¬)", "(눈_눈)", "(￣^￣)", "(｀へ´)", "(；￣Д￣)")
@@ -80,11 +80,17 @@ def summarize(day, identity):
         roll = Stream(identity, day.isoformat(), "compact.score." + domain)
         values[domain] = (ratings[domain] - 1) * 20 + 1 + roll.below(20)
 
-    # Compare the sum to three times each average-score boundary.
-    thresholds = (75, 105, 135, 180, 225, 270)
-    stars = bisect_right(thresholds, sum(values.values())) + 1
+    total = sum(ratings.values())
+    # Keep the seven-star display, but derive its tier from the same six-domain
+    # score used by the detailed report.
+    thresholds = (9, 13, 17, 21, 25, 27)
+    stars = bisect_left(thresholds, total) + 1
     tier = TIERS[stars - 1]
-    strongest = max(values, key=values.__getitem__)
+    if tier != grade_for(total):
+        raise AssertionError("compact and detailed grade mappings diverged")
+    strongest_rating = max(values.values())
+    candidates = tuple(key for key, value in values.items() if value == strongest_rating)
+    strongest = Stream(identity, day.isoformat(), "compact.focus.strong").choose(candidates)
     card = rotation(identity, day, "compact.card." + strongest, CARDS[strongest])
     advice = rotation(identity, day, "compact.comment." + tier, ADVICE[tier])
     scores = tuple((label, values[domain]) for domain, label in DOMAINS)

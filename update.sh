@@ -5,5 +5,12 @@ if ! command -v "$python_bin" >/dev/null 2>&1; then
     printf '%s\n' '更新失败：找不到 Python 3。请先提供 Python 3.11 或更新版本（可设置 PYTHON=/绝对路径/python3）。' >&2
     exit 1
 fi
+python_path=$(command -v "$python_bin")
+case $python_path in
+    /*) ;;
+    */*) python_path="$(CDPATH='' cd -- "$(dirname -- "$python_path")" && pwd -P)/$(basename -- "$python_path")" ;;
+esac
+PYTHON=$python_path
+export PYTHON
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-exec "$python_bin" -I -B "$script_dir/scripts/manage_install.py" update "$@"
+exec "$python_path" -I -B "$script_dir/scripts/manage_install.py" update "$@"

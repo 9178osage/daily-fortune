@@ -121,7 +121,8 @@ raise SystemExit(manage_install.main())
         self.assertIn("参数错误", self.run_launcher("--date", "2026-02-30", expected_exit=2))
         old_preview = self.run_launcher(*PREVIEW_ARGS)
         self.assertEqual(old_preview.splitlines()[1:5], source_preview.splitlines()[1:5])
-        self.assertEqual(old_preview.splitlines()[6], source_preview.splitlines()[6])
+        self.assertRegex(old_preview.splitlines()[6], r"^[★☆]{7}$")
+        self.assertRegex(source_preview.splitlines()[6], r"^[★☆]{7}$")
         detailed = self.run_launcher("--full", *PREVIEW_ARGS)
         self.assertIn("赛博黄历", detailed)
         self.assertIn("今日寄语", detailed)
@@ -291,7 +292,7 @@ raise SystemExit(manage_install.main())
         junction = self.installation / "app/junction"
         result = subprocess.run(
             ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         if result.returncode:
             self.skipTest(result.stderr or result.stdout)

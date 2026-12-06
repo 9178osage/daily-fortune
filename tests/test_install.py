@@ -1047,6 +1047,72 @@ raise SystemExit(manage_install.main())
         self.assertEqual(len(guards), 1)
         self.assertEqual(guards[0].read_bytes(), original)
 
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
+    def test_recovery_cleanup_archives_last_launcher_name_before_unlink(self):
+        launcher = (
+            self.prefix
+            / manage_install.LAUNCHER.parent
+            / f"{manage_install.STAGED_LAUNCHER_PREFIX}{'2' * 32}"
+        )
+        launcher.parent.mkdir(parents=True)
+        raw = b"#!/bin/sh\necho last-name original\n"
+        edited = b"#!/bin/sh\necho last-name EDITED!!\n"
+        self.assertEqual(len(raw), len(edited))
+        launcher.write_bytes(raw)
+        info = launcher.lstat()
+        item = manage_install._VerifiedFile(
+            rel=launcher.relative_to(self.prefix).as_posix(),
+            rel_path=launcher.relative_to(self.prefix),
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            ctime_ns=info.st_ctime_ns,
+            expected_kind="file",
+            expected_hash=manage_install.digest(raw),
+        )
+        held = os.open(launcher, os.O_RDWR)
+        original_unlink = Path.unlink
+
+        def interrupt_after_guard_unlink(path, *args, **kwargs):
+            try:
+                watched = (
+                    path.lstat().st_ino == info.st_ino
+                    and path.name.startswith(".daily-fortune-unlink-guard-")
+                )
+            except OSError:
+                watched = False
+            original_unlink(path, *args, **kwargs)
+            if watched:
+                os.lseek(held, 0, os.SEEK_SET)
+                os.write(held, edited)
+                os.fsync(held)
+                raise KeyboardInterrupt
+
+        try:
+            with patch.object(Path, "unlink", interrupt_after_guard_unlink):
+                with self.assertRaises(KeyboardInterrupt):
+                    manage_install._unlink_verified_file(
+                        self.prefix,
+                        item,
+                        prefix=self.prefix,
+                    )
+        finally:
+            os.close(held)
+        archived = [
+            path
+            for path in self.prefix.rglob("*")
+            if (
+                path.is_file()
+                and path.parent.name.startswith(
+                    manage_install.UNLINK_PRESERVED_PREFIX
+                )
+                and path.read_bytes() == edited
+            )
+        ]
+        self.assertEqual(len(archived), 1)
+        self.assertFalse(launcher.exists())
+
     def test_windows_cleanup_accepts_different_fstat_inode_representation(self):
         target = self.root / "verified.txt"
         raw = b"verified windows file\n"
@@ -1387,6 +1453,93 @@ raise SystemExit(manage_install.main())
                 assert parsed is not None
                 self.assertEqual(parsed[1], expected_hash)
 
+    def test_legacy_empty_formal_record_is_repaired_before_recovery(self):
+        prefix = self.root / "legacy-empty-record-recovery"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        raw = b"legacy launcher matched by manifest\n"
+        source.write_bytes(raw)
+        record = pending / manage_install.PRESERVED_SOURCE_RECORD
+        record.write_bytes(b"")
+        modified: set[Path] = set()
+        external: list[Path] = []
+        preserved: list[Path] = []
+        manage_install._reconcile_preserved_source_record(
+            prefix,
+            pending,
+            modified,
+            external,
+            preserved,
+            manage_install.digest(raw),
+        )
+        self.assertFalse(record.exists())
+        self.assertEqual(source.read_bytes(), raw)
+        self.assertFalse(modified)
+        self.assertFalse(external)
+        self.assertFalse(preserved)
+
+        record.write_bytes(b'{"schema":1')
+        source.write_bytes(b"edited source must remain protected\n")
+        with self.assertRaisesRegex(manage_install.InstallError, "归档记录损坏"):
+            manage_install._reconcile_preserved_source_record(
+                prefix,
+                pending,
+                modified,
+                external,
+                preserved,
+                manage_install.digest(raw),
+            )
+        self.assertTrue(record.is_file())
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 安装启动器")
+    def test_legacy_empty_formal_record_is_repaired_by_all_maintenance_actions(self):
+        old_release = self.root / "legacy-record-old"
+        with ZipFile(MACOS_FIXTURE) as archive:
+            archive.extractall(old_release)
+
+        for action in ("install", "update", "uninstall"):
+            with self.subTest(action=action):
+                self.prefix = self.root / f"legacy-record-{action}"
+                self.manage("install", manager=old_release / "scripts/manage_install.py")
+                old_files = manage_install.read_receipt(self.base / "receipt.json")
+                old_launcher = self.launcher
+                new_launcher = manage_install.launcher_bytes(self.prefix)
+                new_files = dict(old_files)
+                new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(
+                    new_launcher
+                )
+                pending = self.base / manage_install.TRANSACTION
+                saved_launcher = pending / manage_install.LAUNCHER
+                saved_launcher.parent.mkdir(parents=True)
+                old_launcher.rename(saved_launcher)
+                old_launcher.write_bytes(new_launcher)
+                old_launcher.chmod(0o755)
+                journal = manage_install._Journal(
+                    old_files=old_files,
+                    new_files=new_files,
+                )
+                (pending / manage_install.JOURNAL).write_text(
+                    json.dumps(journal.to_dict(), ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                record = pending / manage_install.PRESERVED_SOURCE_RECORD
+                record.write_bytes(b"")
+
+                resumed = self.manage(action, success=(action != "install"))
+                self.assertIn("已恢复上次未完成", resumed.stdout)
+                self.assertFalse(pending.exists())
+                self.assertFalse(record.exists())
+                if action == "install":
+                    self.assertIn("安装目录已有文件", resumed.stderr)
+                    self.manage("uninstall")
+                elif action == "update":
+                    self.assertIn("更新完成", resumed.stdout)
+                    self.manage("uninstall")
+                else:
+                    self.assertIn("卸载完成", resumed.stdout)
+                    self.assertFalse(old_launcher.exists())
+
     def test_preserved_source_record_fsync_failure_is_recoverable(self):
         prefix = self.root / "preserved-record-fsync"
         pending = prefix / manage_install.BASE / manage_install.TRANSACTION
@@ -1558,6 +1711,51 @@ raise SystemExit(manage_install.main())
             new_path,
             manage_install._read_external_preserved_records(prefix, retired),
         )
+        current = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        historical = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'b' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        current.parent.mkdir(parents=True, exist_ok=True)
+        historical.parent.mkdir(parents=True, exist_ok=True)
+        current.write_bytes(b"current conflict edit\n")
+        historical.write_bytes(b"resolved historical edit\n")
+        unregistered = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'d' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        unregistered.parent.mkdir(parents=True)
+        unregistered.write_bytes(b"current unregistered edit\n")
+        record.write_text(json.dumps([str(current)]), encoding="utf-8")
+        historical_transaction = (
+            manage_install.backup_directory(prefix)
+            / f"{manage_install.PRESERVED_PREFIX}{'e' * 32}"
+        )
+        historical_record = (
+            historical_transaction
+            / ".preserved-concurrent-edit"
+            / manage_install.EXTERNAL_PRESERVED_RECORD
+        )
+        historical_record.parent.mkdir(parents=True)
+        historical_record.write_text(
+            json.dumps([str(external), str(historical)]),
+            encoding="utf-8",
+        )
+        recovered = manage_install._read_external_preserved_records(prefix, retired)
+        self.assertEqual(set(recovered), {current, unregistered})
+        self.assertNotIn(historical, recovered)
         outside = prefix.parent / "outside-launcher-edit"
         outside.write_bytes(b"must not be reported\n")
         record.write_text(

@@ -45,6 +45,7 @@ BACKUP_PREFIX = "daily-fortune-backup-"
 PRESERVED_PREFIX = "daily-fortune-preserved-"
 BIN_BACKUPS_DIR = ".daily-fortune-backups"
 BIN_PRESERVED_DIR = ".daily-fortune-preserved"
+UNLINK_PRESERVED_PREFIX = "daily-fortune-unlink-preserved-"
 PRESERVED_SOURCE_RECORD = ".preserved-source-archive.json"
 PRESERVED_SOURCE_TEMP_RECORD = PRESERVED_SOURCE_RECORD + ".tmp"
 EXTERNAL_PRESERVED_RECORD = ".external-preserved-archives.json"
@@ -1891,6 +1892,75 @@ def _archive_launcher_on_volume(prefix: Path, source: Path, *, backup_id: Option
     )
 
 
+def _preserve_launcher_last_name(prefix: Path, source: Path) -> Path:
+    if sys.platform == "win32":
+        raise InstallError("Windows 不使用同卷最后文件名保护。")
+    bin_root = prefix / LAUNCHER.parent
+    base_root = prefix / BASE
+    try:
+        source_info = source.lstat()
+    except OSError as error:
+        raise InstallError("无法读取启动器最后文件名保护源：{}".format(source)) from error
+    if (
+        not stat.S_ISREG(source_info.st_mode)
+        or stat.S_ISLNK(source_info.st_mode)
+        or reparse_point(source_info)
+    ):
+        raise InstallError("启动器最后文件名保护源不是普通文件：{}".format(source))
+    candidates: list[tuple[Path, Path]] = [(prefix, prefix / BIN_PRESERVED_DIR)]
+    if source.is_relative_to(bin_root):
+        candidates.append((bin_root, bin_root / BIN_PRESERVED_DIR))
+    elif source.is_relative_to(base_root):
+        candidates.append((base_root, base_root / PRESERVED_DIR))
+    else:
+        raise InstallError("启动器保护名不在受管同卷目录内：{}".format(source))
+    trusted_parent: Optional[Path] = None
+    archive_root: Optional[Path] = None
+    for candidate_parent, candidate_root in candidates:
+        with suppress(OSError):
+            parent_info = candidate_parent.lstat()
+            if (
+                stat.S_ISDIR(parent_info.st_mode)
+                and not reparse_point(parent_info)
+                and parent_info.st_dev == source_info.st_dev
+                and os.access(candidate_parent, os.W_OK | os.X_OK)
+            ):
+                trusted_parent = candidate_parent
+                archive_root = candidate_root
+                break
+    if trusted_parent is None or archive_root is None:
+        raise InstallError("找不到启动器保护名的同卷保留目录：{}".format(source))
+    safe_parent_chain(prefix, trusted_parent)
+    if exists(archive_root):
+        archive_info = archive_root.lstat()
+        if (
+            not stat.S_ISDIR(archive_info.st_mode)
+            or stat.S_ISLNK(archive_info.st_mode)
+            or reparse_point(archive_info)
+        ):
+            raise InstallError("启动器保留目录不是普通目录或为符号链接：{}".format(archive_root))
+    else:
+        archive_root.mkdir(mode=0o700)
+    archive_dir = archive_root / f"{UNLINK_PRESERVED_PREFIX}{uuid.uuid4().hex}"
+    archive_dir.mkdir(mode=0o700)
+    target = archive_dir / LAUNCHER.name
+    try:
+        os.link(source, target)
+        linked_info = target.lstat()
+        if (
+            linked_info.st_dev != source_info.st_dev
+            or linked_info.st_ino != source_info.st_ino
+        ):
+            raise InstallError("启动器最后文件名保护副本身份不一致：{}".format(target))
+        _fsync_archive_move(target.parent, archive_root, source.parent)
+        return target
+    except BaseException:
+        with suppress(OSError):
+            if not any(archive_dir.iterdir()):
+                archive_dir.rmdir()
+        raise
+
+
 def _archive_preserved_on_source_volume(
     prefix: Path,
     source: Path,
@@ -2126,13 +2196,60 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
                 loaded = parsed
         except (OSError, InstallError, UnicodeError):
             pass
+    historical_paths: set[Path] = set()
+    historical_roots = {
+        prefix / BASE / PRESERVED_DIR,
+        prefix / BACKUPS if WINDOWS else (prefix / BASE).parent,
+    }
+    for historical_root in historical_roots:
+        if not exists(historical_root):
+            continue
+        with suppress(OSError, InstallError):
+            safe_parent_chain(prefix, historical_root)
+            for retained in historical_root.iterdir():
+                if PRESERVED_UUID_NAME.fullmatch(retained.name) is None:
+                    continue
+                retained_info = retained.lstat()
+                if (
+                    not stat.S_ISDIR(retained_info.st_mode)
+                    or stat.S_ISLNK(retained_info.st_mode)
+                    or reparse_point(retained_info)
+                ):
+                    continue
+                historical_record = (
+                    retained
+                    / ".preserved-concurrent-edit"
+                    / EXTERNAL_PRESERVED_RECORD
+                )
+                if historical_record == rec_path or not regular(historical_record):
+                    continue
+                try:
+                    historical_loaded = read_json(
+                        historical_record,
+                        "已处理冲突归档记录",
+                    )
+                except (OSError, InstallError, UnicodeError):
+                    continue
+                if not isinstance(historical_loaded, list):
+                    continue
+                historical_paths.update(
+                    Path(raw)
+                    for raw in historical_loaded
+                    if (
+                        isinstance(raw, str)
+                        and raw
+                        and Path(raw).is_absolute()
+                        and ".." not in Path(raw).parts
+                    )
+                )
     found: list[Path] = []
     seen: set[Path] = set()
     resolved_prefix = prefix.resolve()
 
-    def add_path(cand: Path) -> None:
+    def add_path(cand: Path, *, exclude_historical: bool = False) -> None:
         if (
             cand in seen
+            or (exclude_historical and cand in historical_paths)
             or not cand.is_absolute()
             or ".." in cand.parts
             or not cand.is_relative_to(prefix)
@@ -2176,7 +2293,7 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
                 if PRESERVED_UUID_NAME.fullmatch(dir_path.name) is None:
                     continue
                 for candidate in (dir_path / LAUNCHER, dir_path / LAUNCHER.name):
-                    add_path(candidate)
+                        add_path(candidate, exclude_historical=True)
     return found
 
 
@@ -2921,6 +3038,18 @@ def _unlink_verified_file(
         expected_hash = active_item.expected_hash
         if expected_hash is None:
             return f"{item.rel}（缺少启动器保护校验值）"
+        if guard_info.st_nlink == 1:
+            if prefix is None:
+                return f"{item.rel}（缺少启动器保护根目录）"
+            try:
+                preserved_guard = _preserve_launcher_last_name(prefix, guard)
+            except (OSError, InstallError) as error:
+                return f"{item.rel}（无法持久保留最后一个启动器保护名：{error}）"
+            print(
+                "启动器最后文件名保护副本已保留至：{}".format(preserved_guard),
+                file=sys.stderr,
+            )
+            guard_info = guard.lstat()
         cleanup_guard_item = _VerifiedFile(
             rel=guard.relative_to(root).as_posix(),
             rel_path=guard.relative_to(root),
@@ -5459,12 +5588,23 @@ def _reconcile_preserved_source_record(
     concurrent_modified: set[Path],
     external_preserved: list[Path],
     preserved_sources: list[Path],
+    expected_launcher_hash: Optional[str] = None,
 ) -> None:
     rec_path = pending / PRESERVED_SOURCE_RECORD
     if not exists(rec_path):
         return
     parsed = _parse_preserved_source_record(prefix, rec_path)
     if parsed is None:
+        if (
+            expected_launcher_hash is not None
+            and regular(rec_path)
+            and _matches_file_digest(
+                pending / LAUNCHER,
+                expected_launcher_hash,
+            )
+        ):
+            _unlink_verified_regular_file(rec_path, pending)
+            return
         raise InstallError("跨卷恢复归档记录损坏：{}".format(rec_path))
     arch_file, exp_hash, slot, matched_root = parsed
     arch_dir = matched_root / arch_file.relative_to(matched_root).parts[0]
@@ -5690,6 +5830,7 @@ def _recover_versioned_update(
             concurrent_modified,
             external_preserved,
             preserved_sources,
+            expected_launcher_hash=old_files[launcher_key],
         )
         ops: list[_RecoveryOp] = [("move", saved_app, live_app)]
         staged_launcher_fallback = pending / "new" / LAUNCHER
@@ -5923,6 +6064,7 @@ def _recover_versioned_update(
         concurrent_modified,
         external_preserved,
         preserved_sources,
+        expected_launcher_hash=old_files[launcher_key],
     )
     main_op = _plan_versioned_slot(
         kind="main",
@@ -6395,6 +6537,7 @@ def recover_change(prefix, *, concurrent_abort: bool = False) -> Optional[str]:
         legacy_concurrent,
         legacy_external,
         legacy_preserved,
+        expected_launcher_hash=old_files[LAUNCHER.as_posix()],
     )
     _collect_preserved_concurrent_targets(prefix, pending, legacy_concurrent, legacy_external)
     if legacy_concurrent:

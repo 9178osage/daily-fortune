@@ -2602,11 +2602,7 @@ def _unlink_verified_file_unprotected(
 
     def opened_matches_path(open_info: os.stat_result, path_info: os.stat_result) -> bool:
         if sys.platform == "win32":
-            return (
-                open_info.st_size == path_info.st_size
-                and open_info.st_mtime_ns == path_info.st_mtime_ns
-                and open_info.st_ctime_ns == path_info.st_ctime_ns
-            )
+            return open_info.st_size == path_info.st_size
         return _stat_identity(open_info) == _stat_identity(path_info)
 
     def matches_stream(stream: BinaryIO, fd_info: os.stat_result) -> bool:
@@ -5896,7 +5892,24 @@ def _recover_versioned_update(
         if exists(bin_temp):
             safe_parent_chain(prefix, bin_temp.parent)
 
-    restore_old_code = code_changed and exists(saved_old_code)
+    restore_old_code = (
+        code_changed
+        and exists(saved_old_code)
+        and not exists(live_old_code)
+    )
+    if code_changed and exists(saved_old_code) and exists(live_old_code):
+        preserve_root = pending / ".preserved-from-app"
+        safe_parent_chain(pending, preserve_root)
+        preserve_root.mkdir(mode=0o700, exist_ok=True)
+        preserved_code = preserve_root / old_code_rel
+        if preserved_code.parent != preserve_root:
+            safe_parent_chain(preserve_root, preserved_code.parent)
+            preserved_code.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if exists(preserved_code):
+            preserved_code = preserved_code.with_name(
+                f"{preserved_code.name}-{uuid.uuid4().hex}"
+            )
+        rename_exclusive(saved_old_code, preserved_code)
     evacuate_new_code = code_changed and exists(live_new_code)
     remove_releases_dir = code_changed and old_rid is None and exists(live_releases)
 

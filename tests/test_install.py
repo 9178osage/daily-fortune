@@ -1072,6 +1072,8 @@ raise SystemExit(manage_install.main())
             def __getattr__(self, name):
                 if name == "st_ino":
                     return self._info.st_ino + 1
+                if name in {"st_mtime_ns", "st_ctime_ns"}:
+                    return getattr(self._info, name) + 1
                 return getattr(self._info, name)
 
         def windows_fstat(fd):

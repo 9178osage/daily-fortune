@@ -6,7 +6,6 @@ from datetime import date
 import errno
 import os
 import re
-import shutil
 import stat
 import sys
 from typing import ContextManager
@@ -17,7 +16,7 @@ from .draw_memory import DrawMemoryError, daily_draw
 from .engine import generate
 from .followup import show_followups
 from .identity import IdentityError, load_identity, state_directory
-from .render import render, render_compact, wrap
+from .render import render, render_compact, terminal_width, wrap
 
 
 class Parser(argparse.ArgumentParser):
@@ -114,7 +113,7 @@ def main(argv=None):
 
             colors = virtual_terminal(sys.stdout)
         # An unconfigured terminal can still report zero columns.
-        width = shutil.get_terminal_size(fallback=(76, 24)).columns or 76
+        width = terminal_width()
         draw = nullcontext(True) if args.date or args.full else daily_draw(directory, day)
         with colors as color:
             with draw as first_draw:
@@ -129,7 +128,7 @@ def main(argv=None):
             if tty and sys.stdin.isatty() and not (args.date or args.full or args.plain):
                 if hasattr(sys.stdin, "reconfigure"):
                     sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
-                show_followups(day, identity, width, color=color, emoji=emoji)
+                show_followups(day, identity, color=color, emoji=emoji)
         return 0
     except KeyboardInterrupt:
         return 130

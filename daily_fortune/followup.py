@@ -1,10 +1,11 @@
 """Small optional activities after a fortune in an interactive terminal."""
 
 import secrets
+from typing import Optional
 import unicodedata
 
 from .engine import generate, rotation
-from .render import render, wrap
+from .render import render, terminal_width, wrap
 
 TASKS = (
     "找一件两分钟内能收好的东西，把它放回原位。",
@@ -30,33 +31,43 @@ def _read_option(prompt, width):
     ).strip()
 
 
-def show_followups(day, identity, width, *, color=False, emoji=False):
+def show_followups(day, identity, width: Optional[int] = None, *, color=False, emoji=False):
     """Offer follow-ups after the draw has been committed and its lock released."""
-    width = min(78, width)
     options = "1 展开详卦  ·  2 领今日小事  ·  3 随机择一  ·  回车收阵"
-    prompt = "\n" + "\n".join(wrap(options, width)) + "\n> "
-    detailed_output = None
+    detailed_report = None
+    rendered_detail: Optional[tuple[int, str]] = None
+
+    def current_width() -> int:
+        columns = terminal_width() if width is None else width
+        return max(2, min(78, columns))
 
     def show(line):
-        print("\n".join(wrap(line, width)))
+        print("\n".join(wrap(line, current_width())))
 
     try:
         while True:
+            prompt = "\n" + "\n".join(wrap(options, current_width())) + "\n> "
             selection = input(prompt).strip()
             if not selection:
                 return
+            columns = current_width()
             if selection == "1":
-                if detailed_output is None:
-                    detailed_output = render(generate(day, identity), width, color=color, emoji=emoji)
-                print(detailed_output, end="")
+                if detailed_report is None:
+                    detailed_report = generate(day, identity)
+                if rendered_detail is None or rendered_detail[0] != columns:
+                    rendered_detail = (
+                        columns,
+                        render(detailed_report, columns, color=color, emoji=emoji),
+                    )
+                print(rendered_detail[1], end="")
             elif selection == "2":
                 task = rotation(identity, day, "followup.task", TASKS)
                 show(f"今日可行小事：{task}")
             elif selection == "3":
-                first = _read_option("第一项（回车返回）：", width)
+                first = _read_option("第一项（回车返回）：", columns)
                 if not first:
                     continue
-                second = _read_option("第二项（回车返回）：", width)
+                second = _read_option("第二项（回车返回）：", current_width())
                 if second:
                     chosen = secrets.choice((first, second))
                     show(f"本座随机取：{chosen}。仅供娱乐，决定仍在你。")

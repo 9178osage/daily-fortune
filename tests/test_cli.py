@@ -1,6 +1,8 @@
 import errno
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,14 +14,18 @@ from datetime import date
 from unittest.mock import patch
 
 if sys.platform != "win32":
+    import fcntl
     import pty
     import select
+    import struct
     import termios
     import time
 
 if TYPE_CHECKING:
+    import fcntl
     import pty
     import select
+    import struct
     import termios
     import time
 
@@ -65,17 +71,57 @@ class CliTests(unittest.TestCase):
         tomorrow = self.run_cli("--date", "2026-11-09", "--plain")
         self.assertNotEqual(tomorrow.stdout, expected.stdout)
 
+    def _verify_local_draw_matches_window(self, zone, state, read_today=None):
+        def default_today():
+            return subprocess.check_output(
+                [sys.executable, "-c", "from datetime import date; print(date.today())"],
+                env=dict(self.env, TZ=zone),
+                text=True,
+            ).strip()
+
+        read_today = read_today or default_today
+        local_before = read_today()
+        output = self.run_cli("--plain", TZ=zone, DAILY_FORTUNE_HOME=state)
+        local_after = read_today()
+        self.assertIn("符卡：", output.stdout)
+        candidate_days = (local_before,) if local_before == local_after else (local_before, local_after)
+        expected = {
+            self.run_cli("--plain", "--date", day, TZ=zone, DAILY_FORTUNE_HOME=state).stdout
+            for day in candidate_days
+        }
+        self.assertIn(output.stdout, expected)
+
     def test_local_date_and_utc_boundary(self):
-        # TZ is read by each new process; compare to its own local date.
+        # TZ is read by each new process; compare against dates sampled before and after.
         zones = ("Pacific/Kiritimati", "America/Los_Angeles", "Etc/GMT+12") if os.name != "nt" else ("",)
         for zone in zones:
-            local = subprocess.check_output([sys.executable, "-c", "from datetime import date; print(date.today())"],
-                                             env=dict(self.env, TZ=zone), text=True).strip()
             state = str(self.state / zone.replace("/", "-"))
-            output = self.run_cli("--plain", TZ=zone, DAILY_FORTUNE_HOME=state)
-            explicit = self.run_cli("--plain", "--date", local, TZ=zone, DAILY_FORTUNE_HOME=state)
-            self.assertIn("符卡：", output.stdout)
-            self.assertEqual(output.stdout, explicit.stdout)
+            self._verify_local_draw_matches_window(zone, state)
+
+    def test_local_date_verification_handles_midnight_rollover_without_redraw(self):
+        zone = "UTC" if os.name != "nt" else ""
+        draw_day = DAY.isoformat()
+        day_before = (DAY - timedelta(days=1)).isoformat()
+        day_after = (DAY + timedelta(days=1)).isoformat()
+        orig_run_cli = self.run_cli
+        for pair in ((day_before, draw_day), (draw_day, day_after)):
+            with self.subTest(pair=pair):
+                state = str(self.state / ("rollover-" + "-".join(pair)))
+                readings = iter(pair)
+                draw_calls = 0
+
+                def wrapped_run_cli(*args, **env):
+                    nonlocal draw_calls
+                    if "--date" not in args:
+                        draw_calls += 1
+                        return orig_run_cli(*args, "--date", draw_day, **env)
+                    return orig_run_cli(*args, **env)
+
+                with patch.object(self, "run_cli", side_effect=wrapped_run_cli):
+                    self._verify_local_draw_matches_window(
+                        zone, state, read_today=lambda seq=readings: next(seq),
+                    )
+                self.assertEqual(draw_calls, 1)
 
     def test_help_version_and_invalid_date_do_not_create_state(self):
         for args in (("--help",), ("--version",), ("--date", "2026-02-30"),
@@ -112,20 +158,113 @@ class CliTests(unittest.TestCase):
                     os.close(write_fd)
                 self.assertEqual(process.returncode, 2)
 
+    def _verify_daily_draw_memory(self, zone, state, read_today=None):
+        def default_today():
+            return subprocess.check_output(
+                [sys.executable, "-c", "from datetime import date; print(date.today())"],
+                env=dict(self.env, TZ=zone),
+                text=True,
+            ).strip()
+
+        read_today = read_today or default_today
+        before = read_today()
+        self.assertIn("卦盘总览", self.run_cli("--full", TZ=zone, DAILY_FORTUNE_HOME=state).stdout)
+        first = self.run_cli(TZ=zone, DAILY_FORTUNE_HOME=state)
+        after_first = read_today()
+        self.assertIn("符卡：", first.stdout)
+        candidate_days = (before,) if before == after_first else (before, after_first)
+        previews = {
+            day: self.run_cli("--date", day, TZ=zone, DAILY_FORTUNE_HOME=state).stdout
+            for day in candidate_days
+        }
+        matched_days = [day for day, output in previews.items() if output == first.stdout]
+        self.assertTrue(matched_days, (first.stdout, candidate_days))
+        drawn_day = matched_days[-1]
+        before_repeat = after_first
+        repeat = self.run_cli("--plain", TZ=zone, DAILY_FORTUNE_HOME=state)
+        after_repeat = read_today()
+        self.assertEqual(repeat.returncode, 0)
+        if before_repeat == after_repeat == drawn_day:
+            self.assertTrue(repeat.stdout.startswith("同日诸元未变，前卦仍可用 ("))
+            self.assertNotIn("符卡：", repeat.stdout)
+        elif repeat.stdout.startswith("同日诸元未变，前卦仍可用 ("):
+            self.assertNotIn("符卡：", repeat.stdout)
+        else:
+            repeat_days = (
+                (before_repeat,) if before_repeat == after_repeat else (before_repeat, after_repeat)
+            )
+            repeat_previews = {
+                self.run_cli("--plain", "--date", day, TZ=zone, DAILY_FORTUNE_HOME=state).stdout
+                for day in repeat_days
+            }
+            self.assertIn(repeat.stdout, repeat_previews)
+            follow_up = self.run_cli("--plain", TZ=zone, DAILY_FORTUNE_HOME=state)
+            self.assertTrue(follow_up.stdout.startswith("同日诸元未变，前卦仍可用 ("))
+        self.assertEqual(
+            self.run_cli("--date", drawn_day, TZ=zone, DAILY_FORTUNE_HOME=state).stdout,
+            previews[drawn_day],
+        )
+
     def test_daily_draw_memory(self):
         first_zone = "Pacific/Kiritimati"
-        today = subprocess.check_output([sys.executable, "-c", "from datetime import date; print(date.today())"],
-                                        env=dict(self.env, TZ=first_zone), text=True).strip()
-        preview = self.run_cli("--date", today, TZ=first_zone)
-        self.assertIn("符卡：", preview.stdout)
-        self.assertIn("卦盘总览", self.run_cli("--full", TZ=first_zone).stdout)
-        first = self.run_cli(TZ=first_zone)
-        self.assertEqual(first.stdout, preview.stdout)
-        repeat = self.run_cli("--plain", TZ=first_zone)
-        self.assertEqual(repeat.returncode, 0)
-        self.assertTrue(repeat.stdout.startswith("同日诸元未变，前卦仍可用 ("))
-        self.assertNotIn("符卡：", repeat.stdout)
-        self.assertEqual(self.run_cli("--date", today, TZ=first_zone).stdout, preview.stdout)
+        self._verify_daily_draw_memory(first_zone, str(self.state))
+
+        driver = """
+from datetime import date as real_date
+import os
+import sys
+from daily_fortune import cli
+
+fake_today = real_date.fromisoformat(os.environ["FORTUNE_TEST_TODAY"])
+
+class ControlledDate(real_date):
+    @classmethod
+    def today(cls):
+        return fake_today
+
+cli.date = ControlledDate
+raise SystemExit(cli.main(sys.argv[1:]))
+"""
+        for label, timeline in (
+            ("rollover-before-first-draw", ("2026-11-07", "2026-11-08", "2026-11-08", "2026-11-08")),
+            (
+                "rollover-before-repeat",
+                ("2026-11-08", "2026-11-08", "2026-11-08", "2026-11-09", "2026-11-09"),
+            ),
+        ):
+            with self.subTest(case=label):
+                state_dir = self.state / label
+                clock = iter(timeline)
+                current_day = next(clock)
+
+                def read_controlled_today():
+                    return current_day
+
+                def run_controlled_cli(*args, **env):
+                    nonlocal current_day
+                    if "--date" not in args:
+                        current_day = next(clock)
+                    test_env = dict(self.env, FORTUNE_TEST_TODAY=current_day, **env)
+                    return subprocess.run(
+                        [sys.executable, "-B", "-c", driver, *args],
+                        cwd=ROOT,
+                        env=test_env,
+                        capture_output=True,
+                        encoding="utf-8",
+                    )
+
+                with patch.object(self, "run_cli", side_effect=run_controlled_cli):
+                    self._verify_daily_draw_memory(
+                        first_zone,
+                        str(state_dir),
+                        read_today=read_controlled_today,
+                    )
+                if label == "rollover-before-first-draw":
+                    self.assertTrue((state_dir / "drawn-2026-11-08").exists())
+                    self.assertFalse((state_dir / "drawn-2026-11-07").exists())
+                else:
+                    self.assertTrue((state_dir / "drawn-2026-11-08").exists())
+                    self.assertTrue((state_dir / "drawn-2026-11-09").exists())
 
     @unittest.skipIf(os.name == "nt", "Windows 不使用 IANA TZ 环境变量切换本地时区")
     def test_daily_draw_date_rollover(self):
@@ -264,6 +403,88 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("随机择一", self.run_cli().stdout)
 
     @unittest.skipIf(os.name == "nt", "需要 POSIX 伪终端")
+    def test_interactive_menu_adapts_to_terminal_resize(self):
+        master, slave_fd = pty.openpty()  # type: ignore[attr-defined]
+        slave: Optional[int] = slave_fd
+        process = None
+        buffer = bytearray()
+        deadline = time.monotonic() + 10
+
+        def read_until_prompt(offset: int) -> str:
+            while True:
+                if buffer[offset:].endswith(b"> "):
+                    return buffer[offset:].decode("utf-8")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                    self.fail(f"Interactive CLI timed out: {buffer.decode('utf-8', 'replace')}")
+                chunk = os.read(master, 8192)
+                if not chunk:
+                    self.fail(f"Unexpected EOF: {buffer.decode('utf-8', 'replace')}")
+                buffer.extend(chunk)
+
+        try:
+            try:
+                terminal_attributes = termios.tcgetattr(slave_fd)  # type: ignore[attr-defined]
+                terminal_attributes[3] &= ~getattr(termios, "ECHO")
+                termios.tcsetattr(  # type: ignore[attr-defined]
+                    slave_fd, getattr(termios, "TCSANOW"), terminal_attributes
+                )
+                fcntl.ioctl(  # type: ignore[attr-defined]
+                    slave_fd,
+                    getattr(termios, "TIOCSWINSZ"),
+                    struct.pack("HHHH", 24, 76, 0, 0),
+                )
+                process = subprocess.Popen(
+                    [sys.executable, "-B", str(ROOT / "main.py")],
+                    env=dict(self.env, TERM="xterm-256color", NO_COLOR="1", COLUMNS="76",
+                             LC_ALL="C", PYTHONUTF8="0", PYTHONIOENCODING="ascii"),
+                    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                )
+            finally:
+                os.close(slave_fd)
+                slave = None
+
+            first_screen = read_until_prompt(0)
+            self.assertIn("符卡：", first_screen)
+            after_first_prompt = len(buffer)
+
+            fcntl.ioctl(  # type: ignore[attr-defined]
+                master,
+                getattr(termios, "TIOCSWINSZ"),
+                struct.pack("HHHH", 24, 20, 0, 0),
+            )
+            os.write(master, b"1\n")
+            resized_screen = read_until_prompt(after_first_prompt)
+            self.assertIn("卦盘总览", resized_screen)
+            self.assertTrue(
+                all(display_width(line) <= 20 for line in resized_screen.splitlines()),
+                resized_screen,
+            )
+
+            os.write(master, b"\n")
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                    self.fail(f"Interactive CLI exit timed out: {buffer.decode('utf-8', 'replace')}")
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+            self.assertEqual(process.wait(timeout=2), 0)
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=2)
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
+
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 伪终端")
     def test_tty_ansi_emoji_and_no_color(self):
         for extra, colored in (
             ({}, True),
@@ -277,6 +498,7 @@ class CliTests(unittest.TestCase):
             try:
                 try:
                     tty_env = dict(self.env, TERM="xterm-256color")
+                    tty_env.pop("NO_COLOR", None)
                     tty_env.update(extra)
                     process = subprocess.Popen(
                         [sys.executable, "-I", "-B", str(ROOT / "main.py"),
@@ -348,7 +570,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_identity_accepts_crlf_without_rewriting(self):
-        self.state.mkdir(parents=True)
+        self.state.mkdir(parents=True, mode=0o700)
         key = self.state / "user-id"
         original = (USER + "\r\n").encode("ascii")
         key.write_bytes(original)
@@ -366,6 +588,9 @@ class CliTests(unittest.TestCase):
     def test_old_draw_markers_are_bounded(self):
         self.state.mkdir(mode=0o700)
         today = date(2026, 11, 8)
+        expired = today - timedelta(days=DRAW_HISTORY_DAYS)
+        expired_marker = self.state / f"drawn-{expired.isoformat()}"
+        expired_marker.write_bytes(b"1")
         old = today - timedelta(days=DRAW_HISTORY_DAYS + 1)
         old_marker = self.state / f"drawn-{old.isoformat()}"
         old_marker.write_bytes(b"1")
@@ -378,10 +603,28 @@ class CliTests(unittest.TestCase):
         with daily_draw(self.state, today):
             pass
 
+        self.assertFalse(expired_marker.exists())
         self.assertFalse(old_marker.exists())
         self.assertTrue(recent_marker.exists())
         self.assertTrue(unrelated.exists())
         self.assertTrue((self.state / f"drawn-{today.isoformat()}").exists())
+
+        exact_state = Path(self.temp.name) / "bounded-400"
+        exact_state.mkdir(mode=0o700)
+        for offset in range(1, DRAW_HISTORY_DAYS + 6):
+            past = today - timedelta(days=offset)
+            (exact_state / f"drawn-{past.isoformat()}").write_bytes(b"1")
+        (exact_state / "drawn-note").write_bytes(b"keep")
+        with daily_draw(exact_state, today):
+            pass
+        kept_days = sorted(
+            p.name for p in exact_state.iterdir()
+            if p.name.startswith("drawn-") and p.name != "drawn-note"
+        )
+        self.assertEqual(len(kept_days), DRAW_HISTORY_DAYS)
+        self.assertEqual(kept_days[0], f"drawn-{recent.isoformat()}")
+        self.assertEqual(kept_days[-1], f"drawn-{today.isoformat()}")
+        self.assertTrue((exact_state / "drawn-note").exists())
 
     def test_old_draw_marker_cleanup_tolerates_concurrent_removal(self):
         self.state.mkdir(mode=0o700)
@@ -472,8 +715,40 @@ class CliTests(unittest.TestCase):
         finally:
             self.state.chmod(0o700)
 
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 目录权限")
+    def test_existing_state_directory_permissions(self):
+        private_state = Path(self.temp.name) / "state-700"
+        private_state.mkdir(mode=0o700)
+        private_state.chmod(0o700)
+        ok_result = self.run_cli("--plain", DAILY_FORTUNE_HOME=str(private_state))
+        self.assertEqual(ok_result.returncode, 0, ok_result.stderr)
+        self.assertIn("符卡：", ok_result.stdout)
+
+        wide_state = Path(self.temp.name) / "state 755"
+        wide_state.mkdir(mode=0o755)
+        wide_state.chmod(0o755)
+        expected_hint = f"chmod 700 {shlex.quote(str(wide_state))}"
+        with self.assertRaises(IdentityError) as id_err:
+            load_identity(wide_state)
+        self.assertIn(expected_hint, str(id_err.exception))
+        with self.assertRaises(DrawMemoryError) as draw_err:
+            with daily_draw(wide_state, DAY):
+                pass
+        self.assertIn(expected_hint, str(draw_err.exception))
+        wide_result = self.run_cli("--plain", DAILY_FORTUNE_HOME=str(wide_state))
+        self.assertEqual(wide_result.returncode, 1)
+        self.assertIn(expected_hint, wide_result.stderr)
+        self.assertNotIn("Traceback", wide_result.stderr)
+        self.assertEqual(wide_state.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(list(wide_state.iterdir()), [])
+
+        wide_state.chmod(0o700)
+        fixed_result = self.run_cli("--plain", DAILY_FORTUNE_HOME=str(wide_state))
+        self.assertEqual(fixed_result.returncode, 0, fixed_result.stderr)
+        self.assertIn("符卡：", fixed_result.stdout)
+
     def test_state_files_reject_symlinks(self):
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         target = Path(self.temp.name) / "target"
         target.write_bytes((USER + "\n").encode("ascii"))
         key = self.state / "user-id"
@@ -491,6 +766,66 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(DrawMemoryError), daily_draw(self.state, day):
             self.fail("state symlink was opened")
         self.assertEqual(target.read_bytes(), (USER + "\n").encode("ascii"))
+
+    @unittest.skipIf(os.name == "nt", "需要 POSIX 文件权限")
+    def test_unreadable_unrelated_module_does_not_block_help_or_version(self):
+        app_copy = Path(self.temp.name) / "app-copy"
+        app_copy.mkdir(mode=0o755)
+        shutil.copy2(ROOT / "main.py", app_copy / "main.py")
+        shutil.copytree(
+            ROOT / "daily_fortune",
+            app_copy / "daily_fortune",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        scratch = app_copy / "daily_fortune" / "local_scratch.py"
+        scratch.write_text("# local scratch note\nVALUE = 1\n", encoding="utf-8")
+        scratch.chmod(0o000)
+        cli_mod = app_copy / "daily_fortune" / "cli.py"
+        try:
+            try:
+                scratch.read_bytes()
+            except PermissionError:
+                pass
+            else:
+                self.skipTest("当前账号可读取 0000 文件，无法模拟不可读权限。")
+            for args in (("--help",), ("--version",), ("--date", "2026-11-08", "--plain")):
+                res = subprocess.run(
+                    [sys.executable, "-I", "-B", str(app_copy / "main.py"), *args],
+                    env=self.env,
+                    capture_output=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+            imp = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import runpy; "
+                        f"runpy.run_path({str(app_copy / 'main.py')!r}, run_name='not_main'); "
+                        "import daily_fortune.local_scratch"
+                    ),
+                ],
+                env=self.env,
+                capture_output=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(imp.returncode, 0)
+            self.assertIn("PermissionError", imp.stderr)
+            cli_mod.chmod(0o000)
+            broken = subprocess.run(
+                [sys.executable, "-I", "-B", str(app_copy / "main.py"), "--version"],
+                env=self.env,
+                capture_output=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(broken.returncode, 0)
+            self.assertIn("PermissionError", broken.stderr)
+        finally:
+            cli_mod.chmod(0o644)
+            scratch.chmod(0o644)
 
 
 class LayoutTests(unittest.TestCase):

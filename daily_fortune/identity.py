@@ -3,6 +3,7 @@
 import os
 import re
 import secrets
+import shlex
 import stat
 import sys
 import tempfile
@@ -63,6 +64,11 @@ def load_identity(directory=None):
             sys.platform == "win32" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             raise IdentityError("状态目录不能是符号链接，且必须是目录。")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            raise IdentityError(
+                "状态目录权限过宽，请将其设置为仅当前用户可访问（chmod 700 %s）。"
+                % shlex.quote(str(directory))
+            )
         directory_changed = False
         if not target.exists() and not target.is_symlink():
             fd, temporary = tempfile.mkstemp(prefix=".identity-", dir=str(directory))

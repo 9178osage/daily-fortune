@@ -39,26 +39,40 @@ def sha256_file(path):
 def build_release(tag, dist_dir=None, source_root=ROOT):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("版本标签必须为 vX.Y.Z，例如 v1.6.1。")
+    tag_ref = f"refs/tags/{tag}"
     try:
-        subprocess.run(
-            ["git", "-C", str(source_root), "cat-file", "-e", f"{tag}^{{commit}}"],
+        resolved = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(source_root),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{tag_ref}^{{commit}}",
+            ],
             check=True,
             capture_output=True,
+            text=True,
         )
     except subprocess.CalledProcessError as error:
         raise ValueError("未找到 Git 标签：{}".format(tag)) from error
+    commit = resolved.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+        raise ValueError("未找到 Git 标签：{}".format(tag))
     version = tag.removeprefix("v")
-    if version != read_version(source_root, tag):
+    found_version = read_version(source_root, commit)
+    if version != found_version:
         raise ValueError("标签版本与 daily_fortune/__init__.py 不一致：{} != {}".format(
-            version, read_version(source_root, tag)))
+            version, found_version))
 
-    dist = Path(dist_dir) if dist_dir is not None else source_root / "dist"
+    dist = (Path(dist_dir) if dist_dir is not None else source_root / "dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     archive = dist / f"daily-fortune-{tag}.zip"
     prefix = f"daily-fortune-{tag}/"
     subprocess.run(
         ["git", "-C", str(source_root), "archive", "--format=zip",
-         f"--prefix={prefix}", f"--output={archive}", tag],
+         f"--prefix={prefix}", f"--output={archive}", commit],
         check=True,
         capture_output=True,
     )

@@ -147,22 +147,98 @@ raise SystemExit(manage_install.main())
         self.assertIn("同日诸元未变", self.run_launcher())
 
     def test_update_recovers_after_process_termination(self):
+        live_interrupt_driver = """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+pending_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
+target_ops = int(sys.argv.pop(1))
+orig_rename = manage_install.rename_exclusive
+orig_replace = manage_install.replace_file
+in_live = False
+live_ops = 0
+
+def on_live_op():
+    global live_ops
+    live_ops += 1
+    if live_ops == target_ops:
+        os._exit(73)
+
+def wrapped_rename(source, target):
+    global in_live
+    orig_rename(source, target)
+    if Path(target) == pending_dir:
+        in_live = True
+        return
+    if in_live:
+        on_live_op()
+
+def wrapped_replace(source, target):
+    orig_replace(source, target)
+    if in_live:
+        on_live_op()
+
+manage_install.rename_exclusive = wrapped_rename
+manage_install.replace_file = wrapped_replace
+raise SystemExit(manage_install.main())
+"""
+        recovery_interrupt_driver = """
+import os
+import sys
+from scripts import manage_install
+
+orig_exec = manage_install._execute_recovery_ops
+orig_rename = manage_install.rename_exclusive
+in_recovery = False
+
+def wrapped_exec(ops, **kwargs):
+    global in_recovery
+    in_recovery = True
+    try:
+        return orig_exec(ops, **kwargs)
+    finally:
+        in_recovery = False
+
+def wrapped_rename(source, target):
+    orig_rename(source, target)
+    if in_recovery:
+        os._exit(73)
+
+manage_install._execute_recovery_ops = wrapped_exec
+manage_install.rename_exclusive = wrapped_rename
+raise SystemExit(manage_install.main())
+"""
         source_directory = self.previous_release()
-        for move in (2, 7):
-            with self.subTest(move=move):
+        for op in (2, 5):
+            with self.subTest(op=op):
                 self.manage("install", source_directory=source_directory)
                 self.run_launcher("--plain")
                 state = {path.name: path.read_bytes() for path in
                          (self.installation / "state").iterdir()}
 
-                self.interrupt_after_move("update", move)
+                crashed = subprocess.run(
+                    [sys.executable, "-B", "-c", live_interrupt_driver, str(op), "update", "--prefix", str(self.installation)],
+                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                )
+                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
                 pending = self.installation / ".daily-fortune-transaction"
-                self.assertTrue((pending / "app/main.py").is_file())
-                if move == 2:
-                    self.assertFalse((self.installation / "app").exists())
-                else:
-                    self.interrupt_after_move("update", 1)
-                    self.assertFalse((self.installation / "receipt.json").exists())
+                self.assertTrue((self.installation / "app/main.py").is_file())
+                self.assertTrue((self.installation / "bin/daily-fortune.cmd").is_file())
+                self.assertTrue((self.installation / "receipt.json").is_file())
+                self.assertIn("今日运势", self.run_launcher("--version"))
+                if op == 5:
+                    self.assertTrue((pending / "app/daily_fortune/__init__.py").is_file())
+                    recovery_crash = subprocess.run(
+                        [sys.executable, "-B", "-c", recovery_interrupt_driver, "update", "--prefix", str(self.installation)],
+                        cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(recovery_crash.returncode, 73, recovery_crash.stdout + recovery_crash.stderr)
+                    self.assertTrue((self.installation / "app/main.py").is_file())
+                    self.assertTrue((self.installation / "bin/daily-fortune.cmd").is_file())
+                    self.assertTrue((self.installation / "receipt.json").is_file())
 
                 result = self.manage("update")
                 self.assertIn("已恢复上次未完成", result.stdout)
@@ -189,6 +265,128 @@ raise SystemExit(manage_install.main())
         self.assertIn("已恢复上次未完成", result.stdout)
         self.assertEqual((self.installation / "receipt.json").read_bytes(), receipt)
         self.assertIn("同日诸元未变", self.run_launcher())
+        self.manage("uninstall")
+
+    def test_initial_install_recovers_after_process_termination(self):
+        for move in (2, 3):
+            with self.subTest(move=move):
+                self.interrupt_after_move("install", move)
+                pending = self.installation / ".daily-fortune-transaction"
+                self.assertTrue(pending.is_dir())
+
+                result = self.manage("install")
+                self.assertIn("已撤销上次未完成的首次安装", result.stdout)
+                self.assertIn("安装完成", result.stdout)
+                self.assertFalse(pending.exists())
+                self.assertIn(__version__, self.run_launcher("--version"))
+                self.manage("uninstall")
+
+        self.interrupt_after_move("install", 2)
+        uninstalled = self.manage("uninstall")
+        self.assertIn("已撤销上次未完成的首次安装", uninstalled.stdout)
+        self.assertIn("卸载完成", uninstalled.stdout)
+        self.assertFalse((self.installation / "app").exists())
+
+        self.interrupt_after_move("install", 2)
+        updated = self.manage("update")
+        self.assertIn("已撤销上次未完成的首次安装", updated.stdout)
+        self.assertIn("安装完成", updated.stdout)
+        self.assertIn(__version__, self.run_launcher("--version"))
+        self.manage("uninstall")
+
+    def test_staging_interruption_is_recovered_by_all_actions(self):
+        driver = """
+import os
+import sys
+from scripts import manage_install
+
+def crash(_app):
+    os._exit(73)
+
+manage_install.verify_application = crash
+raise SystemExit(manage_install.main())
+"""
+        for action, expected_marker in (
+            ("install", "安装完成"),
+            ("update", "安装完成"),
+            ("uninstall", "卸载完成"),
+        ):
+            with self.subTest(action=action):
+                self.installation = self.external_directory / f"win-staging-{action}"
+                crashed = subprocess.run(
+                    [sys.executable, "-B", "-c", driver, "install", "--prefix", str(self.installation)],
+                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                )
+                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                staging = self.installation / ".daily-fortune-staging"
+                self.assertTrue(staging.is_dir())
+                self.assertTrue((staging / "journal.json").is_file())
+
+                recovered = self.manage(action, "-Prefix", self.installation)
+                self.assertIn("已撤销上次未完成的首次安装", recovered.stdout)
+                self.assertIn(expected_marker, recovered.stdout)
+                self.assertFalse(staging.exists())
+                self.assertEqual(list(self.installation.glob(".daily-fortune-cleanup-*")), [])
+                self.assertEqual(list((self.installation / "bin").glob(".daily-fortune-launcher-*")), [])
+                if action == "uninstall":
+                    self.assertFalse((self.installation / "app").exists())
+                else:
+                    self.assertIn(__version__, self.run_launcher("--version"))
+                    self.manage("uninstall", "-Prefix", self.installation)
+
+    def test_interrupted_uninstall_cleanup_dir_does_not_block_reinstall(self):
+        driver = """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+rename = manage_install.rename_exclusive
+
+def interrupt(source, target):
+    rename(source, target)
+    if Path(target).name.startswith(manage_install.CLEANUP_PREFIX):
+        os._exit(73)
+
+manage_install.rename_exclusive = interrupt
+raise SystemExit(manage_install.main())
+"""
+        self.manage("install")
+        crashed = subprocess.run(
+            [sys.executable, "-B", "-c", driver, "uninstall", "--prefix", str(self.installation)],
+            cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+        cleanup_dirs = list(self.installation.glob(".daily-fortune-cleanup-*"))
+        self.assertEqual(len(cleanup_dirs), 1)
+        self.assertTrue((self.installation / ".install.lock").is_file())
+        self.assertFalse((self.installation / "app").exists())
+
+        reinstalled = self.manage("install")
+        self.assertIn("安装完成", reinstalled.stdout)
+        self.assertEqual(list(self.installation.glob(".daily-fortune-cleanup-*")), [])
+        self.assertIn(__version__, self.run_launcher("--version"))
+        self.manage("uninstall")
+
+    def test_recovery_preserves_unknown_files_in_transaction(self):
+        self.manage("install", source_directory=self.previous_release())
+        self.interrupt_after_move("update", 3)
+        pending = self.installation / ".daily-fortune-transaction"
+        note = pending / "debug-note.txt"
+        note.write_text("preserve me", encoding="utf-8")
+        (pending / "app/daily_fortune/app-note.txt").write_text("preserve app note", encoding="utf-8")
+
+        result = self.manage("update")
+        self.assertIn("已恢复上次未完成", result.stdout)
+        self.assertIn("debug-note.txt", result.stderr)
+        self.assertFalse(pending.exists())
+        (preserved,) = (self.installation / "backups").glob("daily-fortune-preserved-*")
+        self.assertEqual((preserved / "debug-note.txt").read_text(encoding="utf-8"), "preserve me")
+        self.assertEqual(
+            (preserved / ".preserved-from-app/daily_fortune/app-note.txt").read_text(encoding="utf-8"),
+            "preserve app note",
+        )
+        self.assertIn(__version__, self.run_launcher("--version"))
         self.manage("uninstall")
 
     def test_custom_prefix_uses_its_own_state(self):

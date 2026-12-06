@@ -5,7 +5,10 @@ combining marks, variation selectors, common emoji modifiers/ZWJ and flags;
 no complex emoji are used in aligned report fields.
 """
 
+import os
 import re
+import shutil
+import sys
 import unicodedata
 
 from .content import LABELS
@@ -48,6 +51,17 @@ def cluster_width(cluster):
 
 def display_width(text):
     return sum(cluster_width(c) for c in clusters(text))
+
+
+def terminal_width(fallback=76):
+    """Query live TTY width first so window resizes override stale COLUMNS."""
+    try:
+        columns = os.get_terminal_size(sys.stdout.fileno()).columns
+    except (AttributeError, OSError, ValueError):
+        columns = 0
+    if columns > 0:
+        return columns
+    return shutil.get_terminal_size(fallback=(fallback, 24)).columns or fallback
 
 
 def wrap(text, width, indent=""):

@@ -4,6 +4,7 @@ import re
 from contextlib import contextmanager
 from datetime import date, timedelta
 import os
+import shlex
 import stat
 import sys
 
@@ -29,7 +30,8 @@ DRAW_MARKER = re.compile(r"drawn-([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
 
 def _prune_old_markers(directory, day):
     try:
-        cutoff = day - timedelta(days=DRAW_HISTORY_DAYS)
+        # Retain DRAW_HISTORY_DAYS calendar days including `day` itself.
+        cutoff = day - timedelta(days=DRAW_HISTORY_DAYS - 1)
     except OverflowError:
         cutoff = date.min
     removed = False
@@ -87,6 +89,17 @@ def _lock_marker(marker):
 @contextmanager
 def daily_draw(directory, day):
     """Hold the date lock through output and mark it only after a successful flush."""
+    if os.name != "nt":
+        try:
+            dir_info = directory.lstat()
+        except OSError as exc:
+            raise DrawMemoryError(f"无法检查状态目录权限（{exc.strerror or exc}）。") from exc
+        if not stat.S_ISDIR(dir_info.st_mode):
+            raise DrawMemoryError("状态目录不能是符号链接，且必须是目录。")
+        if stat.S_IMODE(dir_info.st_mode) & 0o077:
+            raise DrawMemoryError(
+                f"状态目录权限过宽，请将其设置为仅当前用户可访问（chmod 700 {shlex.quote(str(directory))}）。"
+            )
     path = directory / f"drawn-{day.isoformat()}"
     try:
         if sys.platform == "win32":

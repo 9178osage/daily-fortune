@@ -46,6 +46,7 @@ PRESERVED_PREFIX = "daily-fortune-preserved-"
 BIN_BACKUPS_DIR = ".daily-fortune-backups"
 BIN_PRESERVED_DIR = ".daily-fortune-preserved"
 UNLINK_PRESERVED_PREFIX = "daily-fortune-unlink-preserved-"
+UNLINK_PRESERVED_NOTICE = ".path-notice.json"
 PRESERVED_SOURCE_RECORD = ".preserved-source-archive.json"
 PRESERVED_SOURCE_TEMP_RECORD = PRESERVED_SOURCE_RECORD + ".tmp"
 EXTERNAL_PRESERVED_RECORD = ".external-preserved-archives.json"
@@ -63,6 +64,9 @@ STAGING = ".daily-fortune-staging"
 JOURNAL = "journal.json"
 HEX32_NAME = re.compile(r"[0-9a-f]{32}\Z")
 PRESERVED_UUID_NAME = re.compile(re.escape(PRESERVED_PREFIX) + r"[0-9a-f]{32}\Z")
+UNLINK_PRESERVED_UUID_NAME = re.compile(
+    re.escape(UNLINK_PRESERVED_PREFIX) + r"[0-9a-f]{32}\Z"
+)
 CLEANUP_UUID_NAME = re.compile(
     re.escape(CLEANUP_PREFIX) + r"(?:(?P<phase>installed|uninstalled|recovered)-)?[0-9a-f]{32}\Z"
 )
@@ -1892,6 +1896,255 @@ def _archive_launcher_on_volume(prefix: Path, source: Path, *, backup_id: Option
     )
 
 
+def _unlink_preserved_roots(prefix: Path) -> tuple[Path, ...]:
+    return (
+        prefix / BIN_PRESERVED_DIR,
+        prefix / LAUNCHER.parent / BIN_PRESERVED_DIR,
+        prefix / BASE / PRESERVED_DIR,
+    )
+
+
+def _write_unlink_preserved_notice(prefix: Path, target: Path) -> Path:
+    notice = target.parent / UNLINK_PRESERVED_NOTICE
+    if exists(notice):
+        parsed = _read_unlink_preserved_notice(prefix, notice)
+        if parsed != target:
+            raise InstallError("启动器归档提示记录指向其他文件：{}".format(notice))
+        return notice
+    info = target.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_ISLNK(info.st_mode)
+        or reparse_point(info)
+    ):
+        raise InstallError("启动器持久归档不是普通文件：{}".format(target))
+    _write_atomic_marker(
+        notice,
+        {
+            "schema": 1,
+            "path": str(target),
+        },
+    )
+    return notice
+
+
+def _read_unlink_preserved_notice(prefix: Path, notice: Path) -> Path:
+    if notice.name != UNLINK_PRESERVED_NOTICE or not regular(notice):
+        raise InstallError("启动器归档提示记录不是普通文件：{}".format(notice))
+    try:
+        payload = read_json(notice, "启动器归档提示记录")
+    except (OSError, InstallError, UnicodeError) as error:
+        raise InstallError("启动器归档提示记录损坏：{}（{}）".format(notice, error)) from error
+    if not isinstance(payload, dict) or set(payload) != {"schema", "path"}:
+        raise InstallError("启动器归档提示记录格式不受支持：{}".format(notice))
+    if type(payload.get("schema")) is not int or payload["schema"] != 1:
+        raise InstallError("启动器归档提示记录版本不受支持：{}".format(notice))
+    raw_target = payload.get("path")
+    if not isinstance(raw_target, str) or not raw_target:
+        raise InstallError("启动器归档提示记录字段损坏：{}".format(notice))
+    target = Path(raw_target)
+    valid_root = False
+    for root in _unlink_preserved_roots(prefix):
+        try:
+            relative = target.relative_to(root)
+        except ValueError:
+            continue
+        if (
+            len(relative.parts) == 2
+            and UNLINK_PRESERVED_UUID_NAME.fullmatch(relative.parts[0]) is not None
+            and Path(relative.parts[1]) == Path(LAUNCHER.name)
+        ):
+            valid_root = True
+            break
+    if (
+        not valid_root
+        or not target.is_absolute()
+        or ".." in target.parts
+        or target.parent != notice.parent
+    ):
+        raise InstallError("启动器归档提示记录路径越界：{}".format(notice))
+    try:
+        safe_parent_chain(prefix, target.parent)
+        target_info = target.lstat()
+    except (OSError, InstallError) as error:
+        raise InstallError("启动器归档提示目标不可读取：{}（{}）".format(target, error)) from error
+    if (
+        not stat.S_ISREG(target_info.st_mode)
+        or stat.S_ISLNK(target_info.st_mode)
+        or reparse_point(target_info)
+    ):
+        raise InstallError("启动器归档提示目标身份不一致：{}".format(target))
+    return target
+
+
+def _clear_unlink_preserved_notice(prefix: Path, target: Path) -> None:
+    notice = target.parent / UNLINK_PRESERVED_NOTICE
+    if not exists(notice):
+        return
+    if _read_unlink_preserved_notice(prefix, notice) != target:
+        raise InstallError("启动器归档提示记录不匹配目标：{}".format(notice))
+    _unlink_verified_regular_file(notice, target.parent)
+    _fsync_dir_required(target.parent)
+
+
+def _emit_unlink_preserved_notice(target: Path) -> None:
+    print(
+        "启动器最后文件名保护副本已保留至：{}".format(target),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _unlink_preserved_archive_paths(prefix: Path) -> list[Path]:
+    targets: list[Path] = []
+    for archive_root in _unlink_preserved_roots(prefix):
+        if not exists(archive_root):
+            continue
+        root_info = archive_root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(root_info.st_mode)
+            or reparse_point(root_info)
+        ):
+            raise InstallError(
+                "启动器持久归档目录不是普通目录：{}".format(archive_root)
+            )
+        safe_parent_chain(prefix, archive_root)
+        for archive_dir in sorted(archive_root.iterdir()):
+            if UNLINK_PRESERVED_UUID_NAME.fullmatch(archive_dir.name) is None:
+                continue
+            info = archive_dir.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or reparse_point(info)
+            ):
+                continue
+            safe_parent_chain(prefix, archive_dir)
+            target = archive_dir / LAUNCHER.name
+            if regular(target):
+                targets.append(target)
+    return targets
+
+
+def _unlink_guard_paths(prefix: Path) -> list[Path]:
+    guards: list[Path] = []
+    candidate_parents = [prefix / LAUNCHER.parent]
+    base = prefix / BASE
+    if exists(base):
+        base_info = base.lstat()
+        if (
+            not stat.S_ISDIR(base_info.st_mode)
+            or stat.S_ISLNK(base_info.st_mode)
+            or reparse_point(base_info)
+        ):
+            raise InstallError("安装管理目录不是普通目录：{}".format(base))
+        for entry in base.iterdir():
+            if entry.name not in {TRANSACTION, STAGING} and not (
+                CLEANUP_UUID_NAME.fullmatch(entry.name)
+                or INIT_INSTALL_NAME.fullmatch(entry.name)
+                or INIT_CHANGE_NAME.fullmatch(entry.name)
+            ):
+                continue
+            candidate_parents.append(entry / LAUNCHER.parent)
+    for parent in candidate_parents:
+        if not exists(parent):
+            continue
+        parent_info = parent.lstat()
+        if (
+            not stat.S_ISDIR(parent_info.st_mode)
+            or stat.S_ISLNK(parent_info.st_mode)
+            or reparse_point(parent_info)
+        ):
+            continue
+        safe_parent_chain(prefix, parent)
+        for entry in parent.iterdir():
+            if not entry.name.startswith(".daily-fortune-unlink-guard-"):
+                continue
+            info = entry.lstat()
+            if (
+                stat.S_ISREG(info.st_mode)
+                and not stat.S_ISLNK(info.st_mode)
+                and not reparse_point(info)
+            ):
+                guards.append(entry)
+    return guards
+
+
+def _matching_unlink_guards(prefix: Path, target: Path) -> list[Path]:
+    target_info = target.lstat()
+    if target_info.st_nlink <= 1:
+        return []
+    matches: list[Path] = []
+    for guard in _unlink_guard_paths(prefix):
+        try:
+            info = guard.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_dev == target_info.st_dev and info.st_ino == target_info.st_ino:
+            matches.append(guard)
+    return matches
+
+
+def _cleanup_matching_unlink_guards(prefix: Path, target: Path) -> bool:
+    all_cleared = True
+    for guard in _matching_unlink_guards(prefix, target):
+        try:
+            info = guard.lstat()
+            raw = guard.read_bytes()
+            rel_path = guard.relative_to(prefix)
+            item = _VerifiedFile(
+                rel=rel_path.as_posix(),
+                rel_path=rel_path,
+                dev=info.st_dev,
+                ino=info.st_ino,
+                size=info.st_size,
+                mtime_ns=info.st_mtime_ns,
+                ctime_ns=info.st_ctime_ns,
+                expected_kind="file",
+                expected_hash=digest(raw),
+            )
+            issue = _unlink_verified_file_unprotected(prefix, item)
+        except (OSError, InstallError, UnicodeError) as error:
+            issue = str(error)
+        if issue is not None:
+            all_cleared = False
+            print(
+                "启动器持久归档已保留，但冗余保护名未清理：{}（{}）".format(
+                    guard,
+                    issue,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+    return all_cleared
+
+
+def _recover_unlink_preserved_notices(prefix: Path) -> None:
+    if sys.platform == "win32" or not exists(prefix):
+        return
+    handled: set[Path] = set()
+    for target in _unlink_preserved_archive_paths(prefix):
+        notice = target.parent / UNLINK_PRESERVED_NOTICE
+        if not exists(notice):
+            continue
+        parsed = _read_unlink_preserved_notice(prefix, notice)
+        _emit_unlink_preserved_notice(parsed)
+        handled.add(parsed)
+        if _cleanup_matching_unlink_guards(prefix, parsed):
+            _clear_unlink_preserved_notice(prefix, parsed)
+
+    for target in _unlink_preserved_archive_paths(prefix):
+        if target in handled or exists(target.parent / UNLINK_PRESERVED_NOTICE):
+            continue
+        if not _matching_unlink_guards(prefix, target):
+            continue
+        _write_unlink_preserved_notice(prefix, target)
+        _emit_unlink_preserved_notice(target)
+        if _cleanup_matching_unlink_guards(prefix, target):
+            _clear_unlink_preserved_notice(prefix, target)
+
+
 def _preserve_launcher_last_name(prefix: Path, source: Path) -> Path:
     if sys.platform == "win32":
         raise InstallError("Windows 不使用同卷最后文件名保护。")
@@ -1953,6 +2206,8 @@ def _preserve_launcher_last_name(prefix: Path, source: Path) -> Path:
         ):
             raise InstallError("启动器最后文件名保护副本身份不一致：{}".format(target))
         _fsync_archive_move(target.parent, archive_root, source.parent)
+        _write_unlink_preserved_notice(prefix, target)
+        _emit_unlink_preserved_notice(target)
         return target
     except BaseException:
         with suppress(OSError):
@@ -2929,6 +3184,7 @@ def _unlink_verified_file(
 ) -> Optional[str]:
     path = root / item.rel_path
     guard: Optional[Path] = None
+    preserved_guard: Optional[Path] = None
     active_item = item
     guardable = (
         sys.platform != "win32"
@@ -3045,10 +3301,6 @@ def _unlink_verified_file(
                 preserved_guard = _preserve_launcher_last_name(prefix, guard)
             except (OSError, InstallError) as error:
                 return f"{item.rel}（无法持久保留最后一个启动器保护名：{error}）"
-            print(
-                "启动器最后文件名保护副本已保留至：{}".format(preserved_guard),
-                file=sys.stderr,
-            )
             guard_info = guard.lstat()
         cleanup_guard_item = _VerifiedFile(
             rel=guard.relative_to(root).as_posix(),
@@ -3065,6 +3317,9 @@ def _unlink_verified_file(
         if guard_issue is not None:
             return guard_issue
         _fsync_dir_required(guard.parent)
+        if preserved_guard is not None:
+            assert prefix is not None
+            _clear_unlink_preserved_notice(prefix, preserved_guard)
     return issue
 
 
@@ -5643,6 +5898,7 @@ def _collect_preserved_concurrent_targets(
     if not exists(conflict_root):
         return
     for ext_path in _read_external_preserved_records(prefix, pending):
+        _record_external_preserved(conflict_root, ext_path)
         if ext_path not in external_preserved:
             external_preserved.append(ext_path)
         concurrent_modified.add(prefix / LAUNCHER)
@@ -7041,6 +7297,7 @@ def main():
             else:
                 created_prefix = not prefix_existed
         with installation_lock(prefix):
+            _recover_unlink_preserved_notices(prefix)
             if _has_uncommitted_initial_install(prefix):
                 _ensure_pending_install_marker(prefix)
                 if action is install:

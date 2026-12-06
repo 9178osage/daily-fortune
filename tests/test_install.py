@@ -1,6 +1,6 @@
 """Install/uninstall integration tests; every destination lives in TemporaryDirectory."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import errno
 import hashlib
 import io
@@ -1766,6 +1766,197 @@ raise SystemExit(manage_install.main())
             outside,
             manage_install._read_external_preserved_records(prefix, retired),
         )
+
+    def test_unindexed_external_archive_is_recorded_during_takeover(self):
+        prefix = self.root / "external-takeover-registers"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        conflict_root = pending / ".preserved-concurrent-edit"
+        conflict_root.mkdir(parents=True)
+        external = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'3' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        external.parent.mkdir(parents=True)
+        external.write_bytes(b"legacy unindexed external edit\n")
+        concurrent: set[Path] = set()
+        discovered: list[Path] = []
+
+        manage_install._collect_preserved_concurrent_targets(
+            prefix,
+            pending,
+            concurrent,
+            discovered,
+        )
+
+        self.assertIn(external, discovered)
+        self.assertIn(prefix / manage_install.LAUNCHER, concurrent)
+        record = conflict_root / manage_install.EXTERNAL_PRESERVED_RECORD
+        self.assertTrue(record.is_file())
+        self.assertEqual(json.loads(record.read_text()), [str(external)])
+        self.assertIn(
+            external,
+            manage_install._read_external_preserved_records(prefix, pending),
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
+    def test_unlink_preserved_notice_is_reprinted_and_guard_is_reaped(self):
+        launcher = (
+            self.prefix
+            / manage_install.LAUNCHER.parent
+            / f"{manage_install.STAGED_LAUNCHER_PREFIX}{'4' * 32}"
+        )
+        launcher.parent.mkdir(parents=True)
+        raw = b"#!/bin/sh\necho path notice original\n"
+        edited = b"#!/bin/sh\necho path notice EDITED!!\n"
+        self.assertEqual(len(raw), len(edited))
+        launcher.write_bytes(raw)
+        info = launcher.lstat()
+        item = manage_install._VerifiedFile(
+            rel=launcher.relative_to(self.prefix).as_posix(),
+            rel_path=launcher.relative_to(self.prefix),
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            ctime_ns=info.st_ctime_ns,
+            expected_kind="file",
+            expected_hash=manage_install.digest(raw),
+        )
+        held = os.open(launcher, os.O_RDWR)
+        real_preserve = manage_install._preserve_launcher_last_name
+
+        def interrupt_after_notice(prefix, guard):
+            os.lseek(held, 0, os.SEEK_SET)
+            os.write(held, edited)
+            os.fsync(held)
+            target = real_preserve(prefix, guard)
+            raise KeyboardInterrupt(target)
+
+        interrupted_output = io.StringIO()
+        try:
+            with (
+                patch.object(
+                    manage_install,
+                    "_preserve_launcher_last_name",
+                    side_effect=interrupt_after_notice,
+                ),
+                redirect_stderr(interrupted_output),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                manage_install._unlink_verified_file(
+                    self.prefix,
+                    item,
+                    prefix=self.prefix,
+                )
+        finally:
+            os.close(held)
+
+        preserved = [
+            path
+            for path in self.prefix.rglob("*")
+            if (
+                path.is_file()
+                and path.parent.name.startswith(
+                    manage_install.UNLINK_PRESERVED_PREFIX
+                )
+                and path.read_bytes() == edited
+            )
+        ]
+        self.assertEqual(len(preserved), 1)
+        target = preserved[0]
+        notice = target.parent / manage_install.UNLINK_PRESERVED_NOTICE
+        self.assertTrue(notice.is_file())
+        self.assertIn(str(target), interrupted_output.getvalue())
+        guards = list(
+            self.prefix.rglob(
+                ".daily-fortune-unlink-guard-*"
+            )
+        )
+        self.assertTrue(guards)
+
+        retry_output = io.StringIO()
+        with redirect_stderr(retry_output):
+            manage_install._recover_unlink_preserved_notices(self.prefix)
+
+        self.assertIn(str(target), retry_output.getvalue())
+        self.assertTrue(target.is_file())
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertFalse(notice.exists())
+        self.assertFalse(
+            list(self.prefix.rglob(".daily-fortune-unlink-guard-*"))
+        )
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
+    def test_unlink_preserved_notice_is_rebuilt_from_hardlink_pair(self):
+        guard = (
+            self.prefix
+            / manage_install.LAUNCHER.parent
+            / (
+                ".daily-fortune-unlink-guard-"
+                f"{'5' * 32}-"
+                f"{manage_install.LAUNCHER.name}"
+            )
+        )
+        guard.parent.mkdir(parents=True)
+        raw = b"hardlink-pair archive without notice\n"
+        guard.write_bytes(raw)
+        initial_output = io.StringIO()
+        with redirect_stderr(initial_output):
+            target = manage_install._preserve_launcher_last_name(
+                self.prefix,
+                guard,
+            )
+        notice = target.parent / manage_install.UNLINK_PRESERVED_NOTICE
+        notice.unlink()
+
+        retry_output = io.StringIO()
+        with redirect_stderr(retry_output):
+            manage_install._recover_unlink_preserved_notices(self.prefix)
+
+        self.assertIn(str(target), retry_output.getvalue())
+        self.assertEqual(target.read_bytes(), raw)
+        self.assertFalse(guard.exists())
+        self.assertFalse(notice.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
+    def test_unlink_preserved_notice_with_one_link_skips_guard_walk(self):
+        guard = (
+            self.prefix
+            / manage_install.LAUNCHER.parent
+            / (
+                ".daily-fortune-unlink-guard-"
+                f"{'6' * 32}-"
+                f"{manage_install.LAUNCHER.name}"
+            )
+        )
+        guard.parent.mkdir(parents=True)
+        guard.write_bytes(b"single-link pending notice\n")
+        with redirect_stderr(io.StringIO()):
+            target = manage_install._preserve_launcher_last_name(
+                self.prefix,
+                guard,
+            )
+        guard.unlink()
+        notice = target.parent / manage_install.UNLINK_PRESERVED_NOTICE
+        self.assertTrue(notice.is_file())
+
+        retry_output = io.StringIO()
+        with (
+            patch.object(
+                manage_install,
+                "_unlink_guard_paths",
+                side_effect=AssertionError("single-link archive must not scan guards"),
+            ),
+            redirect_stderr(retry_output),
+        ):
+            manage_install._recover_unlink_preserved_notices(self.prefix)
+
+        self.assertIn(str(target), retry_output.getvalue())
+        self.assertTrue(target.is_file())
+        self.assertFalse(notice.exists())
 
     @unittest.skipUnless(sys.platform == "darwin", "需要 macOS 扩展 ACL")
     def test_cross_volume_copies_and_stream_restore_preserve_darwin_acl(self):

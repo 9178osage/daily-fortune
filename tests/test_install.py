@@ -1047,6 +1047,48 @@ raise SystemExit(manage_install.main())
         self.assertEqual(len(guards), 1)
         self.assertEqual(guards[0].read_bytes(), original)
 
+    def test_windows_cleanup_accepts_different_fstat_inode_representation(self):
+        target = self.root / "verified.txt"
+        raw = b"verified windows file\n"
+        target.write_bytes(raw)
+        info = target.lstat()
+        item = manage_install._VerifiedFile(
+            rel=target.name,
+            rel_path=Path(target.name),
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            ctime_ns=info.st_ctime_ns,
+            expected_kind="file",
+            expected_hash=manage_install.digest(raw),
+        )
+        original_fstat = os.fstat
+
+        class WindowsStatView:
+            def __init__(self, info):
+                self._info = info
+
+            def __getattr__(self, name):
+                if name == "st_ino":
+                    return self._info.st_ino + 1
+                return getattr(self._info, name)
+
+        def windows_fstat(fd):
+            return WindowsStatView(original_fstat(fd))
+
+        with (
+            patch.object(manage_install.sys, "platform", "win32"),
+            patch.object(manage_install.os, "fstat", side_effect=windows_fstat),
+        ):
+            issue = manage_install._unlink_verified_file(
+                self.root,
+                item,
+                verify_identity=True,
+            )
+        self.assertIsNone(issue)
+        self.assertFalse(target.exists())
+
     @unittest.skipIf(sys.platform == "win32", "需要 POSIX 文件恢复语义")
     def test_restore_sync_failure_keeps_named_temporary_copy(self):
         source = self.root / "restore-source"

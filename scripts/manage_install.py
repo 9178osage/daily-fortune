@@ -1212,6 +1212,42 @@ def replace_file(source, target):
     os.replace(src_path, dst_path)
 
 
+def replace_file_with_backup(source, target, backup):
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "atomic replace with backup requires Windows")
+    src_path = Path(source)
+    dst_path = Path(target)
+    backup_path = Path(backup)
+    src_info = src_path.lstat()
+    if not stat.S_ISREG(src_info.st_mode) or stat.S_ISLNK(src_info.st_mode) or reparse_point(src_info):
+        raise InstallError("替换源文件不是普通文件或为符号链接，已停止：{}".format(src_path))
+    dst_info = dst_path.lstat()
+    if not stat.S_ISREG(dst_info.st_mode) or stat.S_ISLNK(dst_info.st_mode) or reparse_point(dst_info):
+        raise InstallError("替换目标不是普通文件或为符号链接，已停止：{}".format(dst_path))
+    if exists(backup_path):
+        raise FileExistsError(str(backup_path))
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    replace = kernel32.ReplaceFileW
+    replace.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    replace.restype = wintypes.BOOL
+    if not replace(
+        str(dst_path),
+        str(src_path),
+        str(backup_path),
+        0x00000001,
+        None,
+        None,
+    ):
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
+
+
 def rename_swap(source, target):
     if not _supports_rename_swap():
         code: int = getattr(errno, "ENOTSUP", errno.EINVAL)
@@ -2564,6 +2600,15 @@ def _unlink_verified_file_unprotected(
             return f"{item.rel}（{reason}）"
         return item.rel
 
+    def opened_matches_path(open_info: os.stat_result, path_info: os.stat_result) -> bool:
+        if sys.platform == "win32":
+            return (
+                open_info.st_size == path_info.st_size
+                and open_info.st_mtime_ns == path_info.st_mtime_ns
+                and open_info.st_ctime_ns == path_info.st_ctime_ns
+            )
+        return _stat_identity(open_info) == _stat_identity(path_info)
+
     def matches_stream(stream: BinaryIO, fd_info: os.stat_result) -> bool:
         if item.expected_kind in {"journal", "receipt"}:
             if fd_info.st_size > 1024 * 1024:
@@ -2610,7 +2655,7 @@ def _unlink_verified_file_unprotected(
             if (
                 not stat.S_ISREG(fd_pre.st_mode)
                 or reparse_point(fd_pre)
-                or _stat_identity(fd_pre) != _stat_identity(pre_info)
+                or not opened_matches_path(fd_pre, pre_info)
             ):
                 return rejected("打开对象与校验对象不一致")
             if not matches_stream(stream, fd_pre):
@@ -2624,7 +2669,7 @@ def _unlink_verified_file_unprotected(
                 return None
             except OSError as error:
                 return f"{item.rel}（{error}）"
-            if _stat_identity(post_info) != _stat_identity(fd_pre):
+            if _stat_identity(post_info) != _stat_identity(pre_info):
                 return rejected("删除前路径发生变化")
             # On filesystems with 1-second timestamp granularity (e.g. HFS+), re-verify digest before unlink.
             if (
@@ -5166,6 +5211,27 @@ def _switch_versioned_file(
         raise InstallError("当前平台不支持排他文件切换，已停止原地更新。")
 
     safe_parent_chain(pending, saved_dest.parent)
+    if sys.platform == "win32":
+        if (
+            not _matches_expected_slot_file(live, kind, old_files)
+            or not _matches_expected_slot_file(staged_source, kind, new_files)
+        ):
+            raise _ConcurrentModificationError(
+                "受管文件在原子切换前发生变化，已停止更新：{}".format(live)
+            )
+        replace_file_with_backup(staged_source, live, saved_dest)
+        if (
+            not _matches_expected_slot_file(saved_dest, kind, old_files)
+            or not _matches_expected_slot_file(live, kind, new_files)
+        ):
+            with suppress(OSError, InstallError):
+                rename_exclusive(live, staged_source)
+                rename_exclusive(saved_dest, live)
+            raise _ConcurrentModificationError(
+                "受管文件在 Windows 原子切换期间发生变化，已恢复原路径并停止：{}".format(live)
+            )
+        return
+
     capture_path = saved_dest
     try:
         rename_exclusive(live, saved_dest)

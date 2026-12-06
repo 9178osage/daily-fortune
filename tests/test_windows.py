@@ -57,6 +57,7 @@ import sys
 from scripts import manage_install
 
 rename = manage_install.rename_exclusive
+replace_with_backup = manage_install.replace_file_with_backup
 remaining = int(sys.argv.pop(1))
 
 def interrupt(source, target):
@@ -66,7 +67,15 @@ def interrupt(source, target):
     if remaining == 0:
         os._exit(73)
 
+def interrupt_backup(source, target, backup):
+    global remaining
+    replace_with_backup(source, target, backup)
+    remaining -= 1
+    if remaining == 0:
+        os._exit(73)
+
 manage_install.rename_exclusive = interrupt
+manage_install.replace_file_with_backup = interrupt_backup
 raise SystemExit(manage_install.main())
 """
         process = subprocess.run(
@@ -159,6 +168,7 @@ pending_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
 target_ops = int(sys.argv.pop(1))
 orig_rename = manage_install.rename_exclusive
 orig_replace = manage_install.replace_file
+orig_replace_with_backup = manage_install.replace_file_with_backup
 in_live = False
 live_ops = 0
 
@@ -182,8 +192,14 @@ def wrapped_replace(source, target):
     if in_live:
         on_live_op()
 
+def wrapped_replace_with_backup(source, target, backup):
+    orig_replace_with_backup(source, target, backup)
+    if in_live:
+        on_live_op()
+
 manage_install.rename_exclusive = wrapped_rename
 manage_install.replace_file = wrapped_replace
+manage_install.replace_file_with_backup = wrapped_replace_with_backup
 raise SystemExit(manage_install.main())
 """
         recovery_interrupt_driver = """
@@ -379,7 +395,9 @@ raise SystemExit(manage_install.main())
         pending = self.installation / ".daily-fortune-transaction"
         note = pending / "debug-note.txt"
         note.write_text("preserve me", encoding="utf-8")
-        (pending / "app/daily_fortune/app-note.txt").write_text("preserve app note", encoding="utf-8")
+        app_note = pending / "app/daily_fortune/app-note.txt"
+        app_note.parent.mkdir(parents=True, exist_ok=True)
+        app_note.write_text("preserve app note", encoding="utf-8")
 
         result = self.manage("update")
         self.assertIn("已恢复上次未完成", result.stdout)

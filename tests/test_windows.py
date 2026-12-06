@@ -71,7 +71,8 @@ raise SystemExit(manage_install.main())
 """
         process = subprocess.run(
             [sys.executable, "-B", "-c", driver, str(count), action, "--prefix", str(self.installation)],
-            cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+            cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=30,
         )
         self.assertEqual(process.returncode, 73, process.stdout + process.stderr)
 
@@ -221,7 +222,8 @@ raise SystemExit(manage_install.main())
 
                 crashed = subprocess.run(
                     [sys.executable, "-B", "-c", live_interrupt_driver, str(op), "update", "--prefix", str(self.installation)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                    cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
+                    capture_output=True, timeout=30,
                 )
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
                 pending = self.installation / ".daily-fortune-transaction"
@@ -233,7 +235,8 @@ raise SystemExit(manage_install.main())
                     self.assertTrue((pending / "app/daily_fortune/__init__.py").is_file())
                     recovery_crash = subprocess.run(
                         [sys.executable, "-B", "-c", recovery_interrupt_driver, "update", "--prefix", str(self.installation)],
-                        cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                        cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
+                        capture_output=True, timeout=30,
                     )
                     self.assertEqual(recovery_crash.returncode, 73, recovery_crash.stdout + recovery_crash.stderr)
                     self.assertTrue((self.installation / "app/main.py").is_file())
@@ -315,7 +318,8 @@ raise SystemExit(manage_install.main())
                 self.installation = self.external_directory / f"win-staging-{action}"
                 crashed = subprocess.run(
                     [sys.executable, "-B", "-c", driver, "install", "--prefix", str(self.installation)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+                    cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
+                    capture_output=True, timeout=30,
                 )
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
                 staging = self.installation / ".daily-fortune-staging"
@@ -354,7 +358,8 @@ raise SystemExit(manage_install.main())
         self.manage("install")
         crashed = subprocess.run(
             [sys.executable, "-B", "-c", driver, "uninstall", "--prefix", str(self.installation)],
-            cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+            cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=30,
         )
         self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
         cleanup_dirs = list(self.installation.glob(".daily-fortune-cleanup-*"))
@@ -431,6 +436,8 @@ raise SystemExit(manage_install.main())
                 ),
             ),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=30,
         )

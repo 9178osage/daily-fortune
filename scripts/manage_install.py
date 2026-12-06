@@ -2559,6 +2559,11 @@ def _unlink_verified_file_unprotected(
 ) -> Optional[str]:
     path = root / item.rel_path
 
+    def rejected(reason: str) -> str:
+        if sys.platform == "win32":
+            return f"{item.rel}（{reason}）"
+        return item.rel
+
     def matches_stream(stream: BinaryIO, fd_info: os.stat_result) -> bool:
         if item.expected_kind in {"journal", "receipt"}:
             if fd_info.st_size > 1024 * 1024:
@@ -2588,10 +2593,10 @@ def _unlink_verified_file_unprotected(
         or stat.S_ISLNK(pre_info.st_mode)
         or reparse_point(pre_info)
     ):
-        return item.rel
+        return rejected("路径不是普通文件")
     expected_identity = (item.dev, item.ino, item.size, item.mtime_ns, item.ctime_ns)
     if verify_identity and _stat_identity(pre_info) != expected_identity:
-        return item.rel
+        return rejected("路径在登记后发生身份变化")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(str(path), flags)
@@ -2607,12 +2612,12 @@ def _unlink_verified_file_unprotected(
                 or reparse_point(fd_pre)
                 or _stat_identity(fd_pre) != _stat_identity(pre_info)
             ):
-                return item.rel
+                return rejected("打开对象与校验对象不一致")
             if not matches_stream(stream, fd_pre):
-                return item.rel
+                return rejected("文件内容与登记值不一致")
             fd_mid = os.fstat(stream.fileno())
             if _stat_identity(fd_mid) != _stat_identity(fd_pre):
-                return item.rel
+                return rejected("读取时文件身份发生变化")
             try:
                 post_info = path.lstat()
             except FileNotFoundError:
@@ -2620,7 +2625,7 @@ def _unlink_verified_file_unprotected(
             except OSError as error:
                 return f"{item.rel}（{error}）"
             if _stat_identity(post_info) != _stat_identity(fd_pre):
-                return item.rel
+                return rejected("删除前路径发生变化")
             # On filesystems with 1-second timestamp granularity (e.g. HFS+), re-verify digest before unlink.
             if (
                 fd_mid.st_mtime_ns % 1_000_000_000 == 0
@@ -2628,9 +2633,9 @@ def _unlink_verified_file_unprotected(
             ):
                 stream.seek(0)
                 if not matches_stream(stream, fd_pre):
-                    return item.rel
+                    return rejected("低精度时间戳二次校验失败")
                 if _stat_identity(os.fstat(stream.fileno())) != _stat_identity(fd_pre):
-                    return item.rel
+                    return rejected("低精度二次校验时身份变化")
             if sys.platform != "win32":
                 quarantine_dir = Path(
                     tempfile.mkdtemp(
@@ -2748,7 +2753,7 @@ def _unlink_verified_file_unprotected(
     try:
         win_post = path.lstat()
         if _stat_identity(win_post) != _stat_identity(pre_info):
-            return item.rel
+            return rejected("关闭文件后路径发生变化")
         path.unlink()
     except FileNotFoundError:
         return None

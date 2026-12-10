@@ -51,6 +51,8 @@ PRESERVED_SOURCE_RECORD = ".preserved-source-archive.json"
 PRESERVED_SOURCE_TEMP_RECORD = PRESERVED_SOURCE_RECORD + ".tmp"
 EXTERNAL_PRESERVED_RECORD = ".external-preserved-archives.json"
 EXTERNAL_PRESERVED_TEMP_RECORD = EXTERNAL_PRESERVED_RECORD + ".tmp"
+HISTORICAL_EXTERNAL_PRESERVED_RECORD = ".historical-preserved-archives.json"
+HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD = HISTORICAL_EXTERNAL_PRESERVED_RECORD + ".tmp"
 CLEANUP_PREFIX = ".daily-fortune-cleanup-"
 INIT_PREFIX = ".daily-fortune-init-"
 STAGED_LAUNCHER_PREFIX = ".daily-fortune-launcher-"
@@ -2027,6 +2029,35 @@ def _unlink_preserved_archive_paths(prefix: Path) -> list[Path]:
     return targets
 
 
+def _is_unlink_guard_name(name: str) -> bool:
+    prefix = ".daily-fortune-unlink-guard-"
+    if not name.startswith(prefix):
+        return False
+    encoded = name[len(prefix):]
+    if len(encoded) <= 33 or encoded[32] != "-" or not HEX32_NAME.fullmatch(encoded[:32]):
+        return False
+    target_name = encoded[33:]
+    return (
+        target_name == LAUNCHER.name
+        or STAGED_LAUNCHER_NAME.fullmatch(target_name) is not None
+    )
+
+
+def _unlink_quarantine_guard_name(name: str) -> Optional[str]:
+    if not name.startswith("."):
+        return None
+    embedded = name[1:]
+    marker = ".unlink-"
+    marker_at = embedded.rfind(marker)
+    if marker_at <= 0:
+        return None
+    guard_name = embedded[:marker_at]
+    suffix = embedded[marker_at + len(marker):]
+    if not suffix or re.fullmatch(r"[A-Za-z0-9_]{1,32}", suffix) is None:
+        return None
+    return guard_name if _is_unlink_guard_name(guard_name) else None
+
+
 def _unlink_guard_paths(prefix: Path) -> list[Path]:
     guards: list[Path] = []
     candidate_parents = [prefix / LAUNCHER.parent]
@@ -2047,6 +2078,30 @@ def _unlink_guard_paths(prefix: Path) -> list[Path]:
             ):
                 continue
             candidate_parents.append(entry / LAUNCHER.parent)
+    for retained_root in {
+        prefix / BASE / PRESERVED_DIR,
+        (prefix / BASE).parent,
+    }:
+        if not exists(retained_root):
+            continue
+        root_info = retained_root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(root_info.st_mode)
+            or reparse_point(root_info)
+        ):
+            continue
+        safe_parent_chain(prefix, retained_root)
+        for retained in retained_root.iterdir():
+            if PRESERVED_UUID_NAME.fullmatch(retained.name) is None:
+                continue
+            retained_info = retained.lstat()
+            if (
+                stat.S_ISDIR(retained_info.st_mode)
+                and not stat.S_ISLNK(retained_info.st_mode)
+                and not reparse_point(retained_info)
+            ):
+                candidate_parents.append(retained / LAUNCHER.parent)
     for parent in candidate_parents:
         if not exists(parent):
             continue
@@ -2058,39 +2113,70 @@ def _unlink_guard_paths(prefix: Path) -> list[Path]:
         ):
             continue
         safe_parent_chain(prefix, parent)
-        for entry in parent.iterdir():
-            if not entry.name.startswith(".daily-fortune-unlink-guard-"):
+        pending_dirs = [parent]
+        seen_dirs: set[tuple[int, int]] = set()
+        while pending_dirs:
+            directory = pending_dirs.pop()
+            directory_info = directory.lstat()
+            directory_identity = (
+                directory_info.st_dev,
+                directory_info.st_ino,
+            )
+            if directory_identity in seen_dirs:
                 continue
-            info = entry.lstat()
-            if (
-                stat.S_ISREG(info.st_mode)
-                and not stat.S_ISLNK(info.st_mode)
-                and not reparse_point(info)
-            ):
-                guards.append(entry)
+            seen_dirs.add(directory_identity)
+            for entry in sorted(directory.iterdir()):
+                info = entry.lstat()
+                if (
+                    _is_unlink_guard_name(entry.name)
+                    and stat.S_ISREG(info.st_mode)
+                    and not stat.S_ISLNK(info.st_mode)
+                    and not reparse_point(info)
+                ):
+                    guards.append(entry)
+                    continue
+                if (
+                    stat.S_ISDIR(info.st_mode)
+                    and not stat.S_ISLNK(info.st_mode)
+                    and not reparse_point(info)
+                    and _unlink_quarantine_guard_name(entry.name) is not None
+                ):
+                    safe_parent_chain(prefix, entry)
+                    pending_dirs.append(entry)
     return guards
 
 
-def _matching_unlink_guards(prefix: Path, target: Path) -> list[Path]:
+def _matching_unlink_guards(
+    prefix: Path,
+    target: Path,
+) -> list[tuple[Path, int, int]]:
     target_info = target.lstat()
     if target_info.st_nlink <= 1:
         return []
-    matches: list[Path] = []
+    matches: list[tuple[Path, int, int]] = []
     for guard in _unlink_guard_paths(prefix):
         try:
             info = guard.lstat()
         except FileNotFoundError:
             continue
         if info.st_dev == target_info.st_dev and info.st_ino == target_info.st_ino:
-            matches.append(guard)
+            matches.append((guard, info.st_dev, info.st_ino))
     return matches
 
 
 def _cleanup_matching_unlink_guards(prefix: Path, target: Path) -> bool:
     all_cleared = True
-    for guard in _matching_unlink_guards(prefix, target):
+    for guard, expected_dev, expected_ino in _matching_unlink_guards(prefix, target):
+        guard_parent = guard.parent
         try:
             info = guard.lstat()
+            target_info = target.lstat()
+            if (
+                (info.st_dev, info.st_ino) != (expected_dev, expected_ino)
+                or (target_info.st_dev, target_info.st_ino)
+                != (expected_dev, expected_ino)
+            ):
+                raise InstallError("保护名路径已被替换")
             raw = guard.read_bytes()
             rel_path = guard.relative_to(prefix)
             item = _VerifiedFile(
@@ -2117,6 +2203,20 @@ def _cleanup_matching_unlink_guards(prefix: Path, target: Path) -> bool:
                 file=sys.stderr,
                 flush=True,
             )
+            continue
+        current = guard_parent
+        while (
+            current != prefix
+            and _unlink_quarantine_guard_name(current.name) is not None
+        ):
+            try:
+                current.rmdir()
+                _fsync_dir_required(current.parent)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                break
+            current = current.parent
     return all_cleared
 
 
@@ -2392,28 +2492,35 @@ def _write_preserved_source_record(prefix: Path, pending: Path, payload: dict[st
         raise
 
 
-def _record_external_preserved(archive_root: Path, ext_path: Path) -> None:
-    rec_path = archive_root / EXTERNAL_PRESERVED_RECORD
-    temp = archive_root / EXTERNAL_PRESERVED_TEMP_RECORD
+def _record_preserved_path(
+    archive_root: Path,
+    ext_path: Path,
+    *,
+    record_name: str,
+    temp_name: str,
+    label: str,
+) -> None:
+    rec_path = archive_root / record_name
+    temp = archive_root / temp_name
     temp_entries: list[str] = []
     if exists(temp):
         if not regular(temp):
-            raise InstallError("外部保留路径临时记录不是普通文件：{}".format(temp))
+            raise InstallError("{}临时记录不是普通文件：{}".format(label, temp))
         raw = temp.read_bytes()
         if raw:
             try:
-                loaded_temp = _load_json_bytes(raw, "外部保留路径临时记录")
+                loaded_temp = _load_json_bytes(raw, "{}临时记录".format(label))
             except (OSError, InstallError, UnicodeError):
                 if raw.lstrip().startswith(b"["):
                     loaded_temp = None
                 else:
-                    raise InstallError("外部保留路径临时记录损坏：{}".format(temp))
+                    raise InstallError("{}临时记录损坏：{}".format(label, temp))
             if loaded_temp is None:
                 _unlink_verified_regular_file(temp, archive_root)
             elif not isinstance(loaded_temp, list) or not all(
                 isinstance(item, str) for item in loaded_temp
             ):
-                raise InstallError("外部保留路径临时记录格式不受支持：{}".format(temp))
+                raise InstallError("{}临时记录格式不受支持：{}".format(label, temp))
             else:
                 temp_entries = list(loaded_temp)
                 _unlink_verified_regular_file(temp, archive_root)
@@ -2421,9 +2528,9 @@ def _record_external_preserved(archive_root: Path, ext_path: Path) -> None:
             _unlink_verified_regular_file(temp, archive_root)
     entries: list[str] = []
     if exists(rec_path) and regular(rec_path):
-        loaded = read_json(rec_path, "外部保留路径记录")
+        loaded = read_json(rec_path, "{}记录".format(label))
         if not isinstance(loaded, list) or not all(isinstance(item, str) for item in loaded):
-            raise InstallError("外部保留路径记录格式不受支持：{}".format(rec_path))
+            raise InstallError("{}记录格式不受支持：{}".format(label, rec_path))
         entries = list(loaded)
     entries.extend(item for item in temp_entries if item not in entries)
     ext_str = str(ext_path)
@@ -2441,7 +2548,59 @@ def _record_external_preserved(archive_root: Path, ext_path: Path) -> None:
         raise
 
 
-def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
+def _record_external_preserved(archive_root: Path, ext_path: Path) -> None:
+    _record_preserved_path(
+        archive_root,
+        ext_path,
+        record_name=EXTERNAL_PRESERVED_RECORD,
+        temp_name=EXTERNAL_PRESERVED_TEMP_RECORD,
+        label="外部保留路径",
+    )
+
+
+def _record_historical_external_preserved(
+    archive_root: Path,
+    ext_path: Path,
+) -> None:
+    _record_preserved_path(
+        archive_root,
+        ext_path,
+        record_name=HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+        temp_name=HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
+        label="历史保留路径",
+    )
+
+
+def _filesystem_entry_created_ns(info: os.stat_result) -> int:
+    birth_ns = getattr(info, "st_birthtime_ns", None)
+    if isinstance(birth_ns, int) and birth_ns > 0:
+        return birth_ns
+    birth = getattr(info, "st_birthtime", None)
+    if isinstance(birth, (int, float)) and birth > 0:
+        return int(birth * 1_000_000_000)
+    return info.st_ctime_ns
+
+
+def _preserved_archive_not_newer_than_transaction(
+    candidate: Path,
+    conflict_root: Path,
+) -> bool:
+    try:
+        candidate_info = candidate.parent.lstat()
+        transaction_info = conflict_root.lstat()
+    except OSError:
+        return False
+    return _filesystem_entry_created_ns(candidate_info) <= _filesystem_entry_created_ns(
+        transaction_info
+    )
+
+
+def _read_external_preserved_records(
+    prefix: Path,
+    root: Path,
+    *,
+    unattributed_historical: Optional[list[Path]] = None,
+) -> list[Path]:
     rec_path = root / ".preserved-concurrent-edit" / EXTERNAL_PRESERVED_RECORD
     loaded: list[object] = []
     if exists(rec_path) and regular(rec_path):
@@ -2452,6 +2611,31 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
         except (OSError, InstallError, UnicodeError):
             pass
     historical_paths: set[Path] = set()
+    historical_output = unattributed_historical
+    current_historical_record = (
+        root
+        / ".preserved-concurrent-edit"
+        / HISTORICAL_EXTERNAL_PRESERVED_RECORD
+    )
+    if regular(current_historical_record):
+        try:
+            current_historical_loaded = read_json(
+                current_historical_record,
+                "历史保留路径记录",
+            )
+        except (OSError, InstallError, UnicodeError):
+            current_historical_loaded = None
+        if isinstance(current_historical_loaded, list):
+            historical_paths.update(
+                Path(raw)
+                for raw in current_historical_loaded
+                if (
+                    isinstance(raw, str)
+                    and raw
+                    and Path(raw).is_absolute()
+                    and ".." not in Path(raw).parts
+                )
+            )
     historical_roots = {
         prefix / BASE / PRESERVED_DIR,
         prefix / BACKUPS if WINDOWS else (prefix / BASE).parent,
@@ -2471,32 +2655,34 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
                     or reparse_point(retained_info)
                 ):
                     continue
-                historical_record = (
-                    retained
-                    / ".preserved-concurrent-edit"
-                    / EXTERNAL_PRESERVED_RECORD
-                )
-                if historical_record == rec_path or not regular(historical_record):
-                    continue
-                try:
-                    historical_loaded = read_json(
-                        historical_record,
-                        "已处理冲突归档记录",
+                for record_name in (
+                    EXTERNAL_PRESERVED_RECORD,
+                    HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+                ):
+                    historical_record = (
+                        retained / ".preserved-concurrent-edit" / record_name
                     )
-                except (OSError, InstallError, UnicodeError):
-                    continue
-                if not isinstance(historical_loaded, list):
-                    continue
-                historical_paths.update(
-                    Path(raw)
-                    for raw in historical_loaded
-                    if (
-                        isinstance(raw, str)
-                        and raw
-                        and Path(raw).is_absolute()
-                        and ".." not in Path(raw).parts
+                    if historical_record == rec_path or not regular(historical_record):
+                        continue
+                    try:
+                        historical_loaded = read_json(
+                            historical_record,
+                            "已处理冲突归档记录",
+                        )
+                    except (OSError, InstallError, UnicodeError):
+                        continue
+                    if not isinstance(historical_loaded, list):
+                        continue
+                    historical_paths.update(
+                        Path(raw)
+                        for raw in historical_loaded
+                        if (
+                            isinstance(raw, str)
+                            and raw
+                            and Path(raw).is_absolute()
+                            and ".." not in Path(raw).parts
+                        )
                     )
-                )
     found: list[Path] = []
     seen: set[Path] = set()
     resolved_prefix = prefix.resolve()
@@ -2535,6 +2721,8 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
             else:
                 add_path(root / rel)
 
+    conflict_root = root / ".preserved-concurrent-edit"
+
     # Older interrupted candidates could move the source on its own volume
     # before persisting the external path record. Discover those named archive
     # entries from the moved transaction root and the two launcher preserve roots.
@@ -2548,7 +2736,24 @@ def _read_external_preserved_records(prefix: Path, root: Path) -> list[Path]:
                 if PRESERVED_UUID_NAME.fullmatch(dir_path.name) is None:
                     continue
                 for candidate in (dir_path / LAUNCHER, dir_path / LAUNCHER.name):
-                        add_path(candidate, exclude_historical=True)
+                    if (
+                        candidate not in historical_paths
+                        and root == old_pending
+                        and exists(conflict_root)
+                        and _preserved_archive_not_newer_than_transaction(
+                            candidate,
+                            conflict_root,
+                        )
+                    ):
+                        if (
+                            historical_output is not None
+                            and candidate not in historical_output
+                            and exists(candidate)
+                            and regular(candidate)
+                        ):
+                            historical_output.append(candidate)
+                        continue
+                    add_path(candidate, exclude_historical=True)
     return found
 
 
@@ -5897,15 +6102,34 @@ def _collect_preserved_concurrent_targets(
     conflict_root = pending / ".preserved-concurrent-edit"
     if not exists(conflict_root):
         return
-    for ext_path in _read_external_preserved_records(prefix, pending):
+    unattributed_historical: list[Path] = []
+    for ext_path in _read_external_preserved_records(
+        prefix,
+        pending,
+        unattributed_historical=unattributed_historical,
+    ):
         _record_external_preserved(conflict_root, ext_path)
         if ext_path not in external_preserved:
             external_preserved.append(ext_path)
         concurrent_modified.add(prefix / LAUNCHER)
+    for historical_path in unattributed_historical:
+        _record_historical_external_preserved(conflict_root, historical_path)
+        print(
+            "发现归属不明的早期冲突归档（可能来自旧事务，不作为本轮编辑，请人工核对）：{}".format(
+                historical_path
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
     for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
         for filename in filenames:
             full = Path(root_dir) / filename
-            if full == conflict_root / EXTERNAL_PRESERVED_RECORD:
+            if full.parent == conflict_root and filename in {
+                EXTERNAL_PRESERVED_RECORD,
+                EXTERNAL_PRESERVED_TEMP_RECORD,
+                HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+                HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
+            }:
                 continue
             rel = full.relative_to(conflict_root)
             if rel == LAUNCHER:
@@ -5953,7 +6177,16 @@ def _raise_recovered_concurrent_abort(
         if exists(conflict_root):
             for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
                 for filename in sorted(filenames):
-                    if filename == EXTERNAL_PRESERVED_RECORD and Path(root_dir) == conflict_root:
+                    if (
+                        filename
+                        in {
+                            EXTERNAL_PRESERVED_RECORD,
+                            EXTERNAL_PRESERVED_TEMP_RECORD,
+                            HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+                            HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
+                        }
+                        and Path(root_dir) == conflict_root
+                    ):
                         continue
                     archived_files.append(str(Path(root_dir) / filename))
         for ext_path in _read_external_preserved_records(prefix, retired_dest):

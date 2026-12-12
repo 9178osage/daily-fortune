@@ -57,6 +57,10 @@ HISTORICAL_EXTERNAL_PENDING_RECORD = ".historical-preserved-pending.json"
 HISTORICAL_EXTERNAL_PENDING_TEMP_RECORD = HISTORICAL_EXTERNAL_PENDING_RECORD + ".tmp"
 HISTORICAL_EXTERNAL_REPORTED_RECORD = ".historical-preserved-reported.json"
 HISTORICAL_EXTERNAL_REPORTED_TEMP_RECORD = HISTORICAL_EXTERNAL_REPORTED_RECORD + ".tmp"
+CONFLICT_DELIVERY_PENDING_RECORD = ".daily-fortune-conflict-delivery-pending.json"
+CONFLICT_DELIVERY_PENDING_TEMP_RECORD = CONFLICT_DELIVERY_PENDING_RECORD + ".tmp"
+CONFLICT_DELIVERY_REPORTED_RECORD = ".daily-fortune-conflict-delivery-reported.json"
+CONFLICT_DELIVERY_REPORTED_TEMP_RECORD = CONFLICT_DELIVERY_REPORTED_RECORD + ".tmp"
 CLEANUP_PREFIX = ".daily-fortune-cleanup-"
 INIT_PREFIX = ".daily-fortune-init-"
 STAGED_LAUNCHER_PREFIX = ".daily-fortune-launcher-"
@@ -2776,6 +2780,316 @@ def _validated_preserved_path(prefix: Path, candidate: Path) -> Optional[Path]:
     except (OSError, RuntimeError, InstallError):
         return None
     return candidate if regular(candidate) else None
+
+
+def _conflict_delivery_directory(prefix: Path) -> Path:
+    directory = prefix / BASE / PRESERVED_DIR
+    safe_parent_chain(prefix, directory.parent)
+    if exists(directory):
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or reparse_point(info)
+        ):
+            raise InstallError(
+                "冲突提示记录目录不是普通目录：{}".format(directory)
+            )
+    else:
+        directory.mkdir(mode=0o700)
+        if sys.platform != "win32":
+            os.chmod(directory, 0o700)
+        _fsync_dir_required(directory.parent)
+    return directory
+
+
+def _read_conflict_delivery_entries(
+    prefix: Path,
+    record_name: str,
+    label: str,
+) -> list[dict[str, object]]:
+    directory = _conflict_delivery_directory(prefix)
+    return_path = directory / record_name
+    if not exists(return_path):
+        return []
+    if not regular(return_path):
+        raise InstallError("{}不是普通文件：{}".format(label, return_path))
+    loaded = read_json(return_path, label)
+    if not isinstance(loaded, dict) or set(loaded) != {"schema", "entries"}:
+        raise InstallError("{}格式不受支持：{}".format(label, return_path))
+    if type(loaded.get("schema")) is not int or loaded["schema"] != 1:
+        raise InstallError("{}版本不受支持：{}".format(label, return_path))
+    entries = loaded["entries"]
+    if not isinstance(entries, list):
+        raise InstallError("{}条目损坏：{}".format(label, return_path))
+    checked: list[dict[str, object]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {
+            "path",
+            "relative",
+            "hash",
+        }:
+            raise InstallError("{}条目格式不受支持：{}".format(label, return_path))
+        path = entry.get("path")
+        relative = entry.get("relative")
+        expected_hash = entry.get("hash")
+        if (
+            not isinstance(path, str)
+            or not path
+            or not isinstance(relative, (str, type(None)))
+            or not isinstance(expected_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+        ):
+            raise InstallError("{}条目字段损坏：{}".format(label, return_path))
+        if relative is not None:
+            rel_path = Path(relative)
+            if (
+                not relative
+                or rel_path.is_absolute()
+                or ".." in rel_path.parts
+            ):
+                raise InstallError("{}相对路径越界：{}".format(label, return_path))
+        checked.append(
+            {
+                "path": path,
+                "relative": relative,
+                "hash": expected_hash,
+            }
+        )
+    return checked
+
+
+def _write_conflict_delivery_entries(
+    prefix: Path,
+    record_name: str,
+    temp_name: str,
+    entries: list[dict[str, object]],
+    label: str,
+) -> None:
+    directory = _conflict_delivery_directory(prefix)
+    destination = directory / record_name
+    temporary = directory / temp_name
+    data = json.dumps(
+        {"schema": 1, "entries": entries},
+        ensure_ascii=False,
+        sort_keys=True,
+    ).encode("utf-8")
+    if exists(temporary):
+        if not regular(temporary):
+            raise InstallError("{}临时记录不是普通文件：{}".format(label, temporary))
+        _unlink_verified_regular_file(temporary, directory)
+    write_new(temporary, data, 0o600, sync=True)
+    try:
+        os.replace(temporary, destination)
+        _fsync_dir_required(directory)
+    except BaseException:
+        with suppress(OSError):
+            if exists(temporary):
+                temporary.unlink()
+        raise
+
+
+def _conflict_delivery_entry_key(
+    entry: dict[str, object],
+) -> tuple[str, Optional[str], str]:
+    return (
+        str(entry["path"]),
+        entry["relative"] if isinstance(entry["relative"], str) else None,
+        str(entry["hash"]),
+    )
+
+
+def _stage_conflict_delivery(
+    prefix: Path,
+    pending: Path,
+    paths: list[Path],
+) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    seen: set[tuple[str, Optional[str], str]] = set()
+    for path in paths:
+        valid = _validated_preserved_path(prefix, path)
+        if valid is None:
+            continue
+        raw = valid.read_bytes()
+        relative: Optional[str] = None
+        if valid.is_relative_to(pending):
+            relative = valid.relative_to(pending).as_posix()
+        entry: dict[str, object] = {
+            "path": str(valid),
+            "relative": relative,
+            "hash": digest(raw),
+        }
+        key = _conflict_delivery_entry_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+    if not entries:
+        return []
+    existing = _read_conflict_delivery_entries(
+        prefix,
+        CONFLICT_DELIVERY_PENDING_RECORD,
+        "冲突待提示记录",
+    )
+    merged = list(existing)
+    known = {_conflict_delivery_entry_key(entry) for entry in merged}
+    for entry in entries:
+        if _conflict_delivery_entry_key(entry) not in known:
+            merged.append(entry)
+    _write_conflict_delivery_entries(
+        prefix,
+        CONFLICT_DELIVERY_PENDING_RECORD,
+        CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+        merged,
+        "冲突待提示记录",
+    )
+    return entries
+
+
+def _retained_conflict_roots(prefix: Path) -> list[Path]:
+    roots: list[Path] = []
+    base = prefix / BASE
+    root_candidates = {
+        base,
+        prefix / BASE / PRESERVED_DIR,
+        prefix / BASE / BACKUPS,
+        base.parent,
+    }
+    for root in sorted(root_candidates, key=str):
+        if not root.is_relative_to(prefix) or not exists(root):
+            continue
+        with suppress(OSError, InstallError):
+            safe_parent_chain(prefix, root)
+            info = root.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or stat.S_ISLNK(info.st_mode)
+                or reparse_point(info)
+            ):
+                continue
+            for entry in root.iterdir():
+                if entry == base or (
+                    CLEANUP_UUID_NAME.fullmatch(entry.name) is not None
+                    or PRESERVED_UUID_NAME.fullmatch(entry.name) is not None
+                    or entry.name == TRANSACTION
+                ):
+                    entry_info = entry.lstat()
+                    if (
+                        stat.S_ISDIR(entry_info.st_mode)
+                        and not stat.S_ISLNK(entry_info.st_mode)
+                        and not reparse_point(entry_info)
+                    ):
+                        roots.append(entry)
+    return roots
+
+
+def _resolve_conflict_delivery_entry(
+    prefix: Path,
+    entry: dict[str, object],
+) -> Optional[Path]:
+    expected_hash = str(entry["hash"])
+    original = Path(str(entry["path"]))
+    if (
+        (resolved := _validated_preserved_path(prefix, original)) is not None
+        and _matches_file_digest(resolved, expected_hash)
+    ):
+        return resolved
+    relative_raw = entry["relative"]
+    if not isinstance(relative_raw, str) or not relative_raw:
+        return None
+    relative = Path(relative_raw)
+    for retained_root in _retained_conflict_roots(prefix):
+        candidate = retained_root / relative
+        resolved = _validated_preserved_path(prefix, candidate)
+        if resolved is not None and _matches_file_digest(resolved, expected_hash):
+            return resolved
+    return None
+
+
+def _replay_conflict_deliveries(prefix: Path) -> None:
+    pending_path = (
+        prefix
+        / BASE
+        / PRESERVED_DIR
+        / CONFLICT_DELIVERY_PENDING_RECORD
+    )
+    reported_path = (
+        prefix
+        / BASE
+        / PRESERVED_DIR
+        / CONFLICT_DELIVERY_REPORTED_RECORD
+    )
+    if not exists(pending_path):
+        if exists(reported_path):
+            _unlink_verified_regular_file(
+                reported_path,
+                reported_path.parent,
+            )
+        return
+    if exists(prefix / BASE / TRANSACTION):
+        return
+    pending = _read_conflict_delivery_entries(
+        prefix,
+        CONFLICT_DELIVERY_PENDING_RECORD,
+        "冲突待提示记录",
+    )
+    if not pending:
+        if exists(reported_path):
+            _unlink_verified_regular_file(
+                reported_path,
+                reported_path.parent,
+            )
+        _unlink_verified_regular_file(pending_path, pending_path.parent)
+        return
+    reported = _read_conflict_delivery_entries(
+        prefix,
+        CONFLICT_DELIVERY_REPORTED_RECORD,
+        "冲突已提示记录",
+    )
+    reported_keys = {
+        _conflict_delivery_entry_key(entry) for entry in reported
+    }
+    unresolved: list[dict[str, object]] = []
+    for entry in pending:
+        key = _conflict_delivery_entry_key(entry)
+        if key in reported_keys:
+            continue
+        resolved = _resolve_conflict_delivery_entry(prefix, entry)
+        if resolved is None:
+            print(
+                "冲突归档原路径已移动且未找到匹配副本，已保留索引待人工核对：{}".format(
+                    entry["path"]
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            unresolved.append(entry)
+            continue
+        print(
+            "本轮冲突的另一份编辑已保留至：{}".format(resolved),
+            file=sys.stderr,
+            flush=True,
+        )
+        reported.append(entry)
+        reported_keys.add(key)
+    _write_conflict_delivery_entries(
+        prefix,
+        CONFLICT_DELIVERY_REPORTED_RECORD,
+        CONFLICT_DELIVERY_REPORTED_TEMP_RECORD,
+        reported,
+        "冲突已提示记录",
+    )
+    if unresolved:
+        _write_conflict_delivery_entries(
+            prefix,
+            CONFLICT_DELIVERY_PENDING_RECORD,
+            CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+            unresolved,
+            "冲突待提示记录",
+        )
+        return
+    _unlink_verified_regular_file(reported_path, reported_path.parent)
+    _unlink_verified_regular_file(pending_path, pending_path.parent)
 
 
 def _read_external_preserved_records(
@@ -6338,8 +6652,44 @@ def _collect_preserved_concurrent_targets(
             historical_path,
         )
         if validated_historical is None:
+            missing_safely = False
+            if (
+                historical_path.is_absolute()
+                and ".." not in historical_path.parts
+                and historical_path.is_relative_to(prefix)
+            ):
+                try:
+                    safe_parent_chain(prefix, historical_path.parent)
+                except (OSError, RuntimeError, InstallError):
+                    missing_safely = False
+                else:
+                    try:
+                        historical_path.lstat()
+                    except FileNotFoundError:
+                        missing_safely = True
+                    except OSError:
+                        missing_safely = False
+            if missing_safely:
+                print(
+                    "先前已提示的历史冲突归档已不在原位置，视为用户已处理：{}".format(
+                        historical_path
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _record_historical_external_reported(
+                    conflict_root,
+                    historical_path,
+                )
+                _remove_historical_external_pending(
+                    conflict_root,
+                    historical_path,
+                )
+                continue
             raise InstallError(
-                "历史冲突归档待提示路径不可读取：{}".format(historical_path)
+                "历史冲突归档待提示路径不可读取或不安全：{}".format(
+                    historical_path
+                )
             )
         print(
             "发现归属不明的早期冲突归档（可能来自旧事务，不作为本轮编辑，请人工核对）：{}".format(
@@ -6400,6 +6750,31 @@ def _raise_recovered_concurrent_abort(
     external_preserved: tuple[Path, ...] = (),
     preserved_sources: tuple[Path, ...] = (),
 ) -> None:
+    conflict_delivery_paths: list[Path] = list(external_preserved)
+    conflict_delivery_paths.extend(preserved_sources)
+    conflict_root = pending / ".preserved-concurrent-edit"
+    if exists(conflict_root):
+        for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
+            for filename in sorted(filenames):
+                candidate = Path(root_dir) / filename
+                if (
+                    candidate.parent == conflict_root
+                    and filename
+                    in {
+                        EXTERNAL_PRESERVED_RECORD,
+                        EXTERNAL_PRESERVED_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+                        HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_PENDING_RECORD,
+                        HISTORICAL_EXTERNAL_PENDING_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_REPORTED_RECORD,
+                        HISTORICAL_EXTERNAL_REPORTED_TEMP_RECORD,
+                    }
+                ):
+                    continue
+                if regular(candidate):
+                    conflict_delivery_paths.append(candidate)
+    _stage_conflict_delivery(prefix, pending, conflict_delivery_paths)
     retired_dest = retire_change(
         prefix,
         pending,
@@ -6410,6 +6785,7 @@ def _raise_recovered_concurrent_abort(
         backup_id=journal.backup_id,
         phase="recovered",
     )
+    _replay_conflict_deliveries(prefix)
     archived_files: list[str] = []
     if retired_dest is not None:
         conflict_root = retired_dest / ".preserved-concurrent-edit"
@@ -7774,6 +8150,7 @@ def main():
                 created_prefix = not prefix_existed
         with installation_lock(prefix):
             _recover_unlink_preserved_notices(prefix)
+            _replay_conflict_deliveries(prefix)
             if _has_uncommitted_initial_install(prefix):
                 _ensure_pending_install_marker(prefix)
                 if action is install:

@@ -7,7 +7,6 @@ if sys.version_info < (3, 11):
     sys.exit(1)
 
 import argparse
-from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 import ctypes
 from dataclasses import dataclass
@@ -1736,12 +1735,10 @@ def preserved_directory(prefix: Path, *, source: Optional[Path] = None) -> Path:
     return _fallback_preserved_directory(prefix)
 
 
-def _move_to_preserved(prefix: Path, source: Path, *, before_move=None) -> Path:
+def _move_to_preserved(prefix: Path, source: Path) -> Path:
     target_dir = preserved_directory(prefix, source=source)
     destination = target_dir / (PRESERVED_PREFIX + uuid.uuid4().hex)
     try:
-        if before_move is not None:
-            before_move(destination)
         rename_exclusive(source, destination)
         return destination
     except OSError as error:
@@ -1751,8 +1748,6 @@ def _move_to_preserved(prefix: Path, source: Path, *, before_move=None) -> Path:
         if fallback == target_dir:
             raise
         fallback_dest = fallback / (PRESERVED_PREFIX + uuid.uuid4().hex)
-        if before_move is not None:
-            before_move(fallback_dest)
         rename_exclusive(source, fallback_dest)
         return fallback_dest
 
@@ -2787,20 +2782,6 @@ def _validated_preserved_path(prefix: Path, candidate: Path) -> Optional[Path]:
     return candidate if regular(candidate) else None
 
 
-def _conflict_delivery_identity(info: os.stat_result) -> Optional[list[int]]:
-    inode = int(info.st_ino)
-    if inode == 0:
-        return None
-    return [int(info.st_dev), inode]
-
-
-def _conflict_delivery_file_identity(path: Path) -> Optional[list[int]]:
-    try:
-        return _conflict_delivery_identity(path.lstat())
-    except OSError:
-        return None
-
-
 def _conflict_delivery_directory(prefix: Path) -> Path:
     directory = prefix / BASE / PRESERVED_DIR
     safe_parent_chain(prefix, directory.parent)
@@ -2836,34 +2817,18 @@ def _read_conflict_delivery_entries(
     loaded = read_json(return_path, label)
     if not isinstance(loaded, dict) or set(loaded) != {"schema", "entries"}:
         raise InstallError("{}格式不受支持：{}".format(label, return_path))
-    schema = loaded.get("schema")
-    if type(schema) is not int or schema not in {1, 2}:
+    if type(loaded.get("schema")) is not int or loaded["schema"] != 1:
         raise InstallError("{}版本不受支持：{}".format(label, return_path))
     entries = loaded["entries"]
     if not isinstance(entries, list):
         raise InstallError("{}条目损坏：{}".format(label, return_path))
     checked: list[dict[str, object]] = []
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise InstallError("{}条目格式不受支持：{}".format(label, return_path))
-        if schema == 1:
-            expected_keys = {"path", "relative", "hash"}
-        else:
-            expected_keys = {
-                "path",
-                "relative",
-                "hash",
-                "transaction_id",
-                "retained_root",
-                "role",
-                "slot",
-            }
-        v2_optional_keys = {"unresolved", "identity"}
-        if set(entry) != expected_keys and not (
-            schema == 2
-            and expected_keys <= set(entry)
-            and set(entry) <= expected_keys | v2_optional_keys
-        ):
+        if not isinstance(entry, dict) or set(entry) != {
+            "path",
+            "relative",
+            "hash",
+        }:
             raise InstallError("{}条目格式不受支持：{}".format(label, return_path))
         path = entry.get("path")
         relative = entry.get("relative")
@@ -2891,72 +2856,6 @@ def _read_conflict_delivery_entries(
                 "hash": expected_hash,
             }
         )
-        if schema == 2:
-            transaction_id = entry.get("transaction_id")
-            retained_root = entry.get("retained_root")
-            role = entry.get("role")
-            slot = entry.get("slot")
-            if (
-                not isinstance(transaction_id, str)
-                or not transaction_id
-                or not isinstance(retained_root, (str, type(None)))
-                or role
-                not in {
-                    "current_edit",
-                    "preserved_edit",
-                    "original_reference",
-                    "current_reference",
-                    "unknown",
-                }
-                or not isinstance(slot, (str, type(None)))
-            ):
-                raise InstallError("{}条目字段损坏：{}".format(label, return_path))
-            if retained_root is not None:
-                retained_path = Path(retained_root)
-                if (
-                    not retained_path.is_absolute()
-                    or ".." in retained_path.parts
-                ):
-                    raise InstallError(
-                        "{}事务根路径越界：{}".format(label, return_path)
-                    )
-            if slot is not None:
-                slot_path = Path(slot)
-                if (
-                    not slot
-                    or slot_path.is_absolute()
-                    or ".." in slot_path.parts
-                ):
-                    raise InstallError(
-                        "{}槽位路径越界：{}".format(label, return_path)
-                    )
-            unresolved = entry.get("unresolved", False)
-            if type(unresolved) is not bool:
-                raise InstallError("{}条目字段损坏：{}".format(label, return_path))
-            identity = entry.get("identity")
-            if identity is not None and (
-                not isinstance(identity, list)
-                or len(identity) != 2
-                or any(type(value) is not int or value < 0 for value in identity)
-            ):
-                raise InstallError("{}条目字段损坏：{}".format(label, return_path))
-            checked[-1].update(
-                transaction_id=transaction_id,
-                retained_root=retained_root,
-                role=role,
-                slot=slot,
-                unresolved=unresolved,
-                identity=list(identity) if identity is not None else None,
-            )
-        else:
-            checked[-1].update(
-                transaction_id="legacy",
-                retained_root=None,
-                role="unknown",
-                slot=None,
-                unresolved=False,
-                identity=None,
-            )
     return checked
 
 
@@ -2971,12 +2870,7 @@ def _write_conflict_delivery_entries(
     destination = directory / record_name
     temporary = directory / temp_name
     data = json.dumps(
-        {
-            "schema": 2
-            if any("transaction_id" in entry for entry in entries)
-            else 1,
-            "entries": entries,
-        },
+        {"schema": 1, "entries": entries},
         ensure_ascii=False,
         sort_keys=True,
     ).encode("utf-8")
@@ -2997,146 +2891,39 @@ def _write_conflict_delivery_entries(
 
 def _conflict_delivery_entry_key(
     entry: dict[str, object],
-) -> tuple[object, ...]:
-    raw_transaction_id = entry.get("transaction_id")
-    raw_retained_root = entry.get("retained_root")
-    raw_role = entry.get("role")
-    raw_slot = entry.get("slot")
-    raw_relative = entry.get("relative")
-    raw_identity = entry.get("identity")
-    identity = (
-        tuple(raw_identity)
-        if (
-            isinstance(raw_identity, list)
-            and len(raw_identity) == 2
-            and all(type(value) is int for value in raw_identity)
-        )
-        else None
-    )
+) -> tuple[str, Optional[str], str]:
     return (
-        raw_transaction_id if isinstance(raw_transaction_id, str) else None,
-        raw_retained_root if isinstance(raw_retained_root, str) else None,
-        raw_role if isinstance(raw_role, str) else None,
-        raw_slot if isinstance(raw_slot, str) else None,
         str(entry["path"]),
-        raw_relative if isinstance(raw_relative, str) else None,
+        entry["relative"] if isinstance(entry["relative"], str) else None,
         str(entry["hash"]),
-        identity,
-        entry.get("unresolved") is True,
     )
-
-
-def _conflict_delivery_logical_key(
-    entry: dict[str, object],
-) -> tuple[Optional[str], str, Optional[str], Optional[str]]:
-    transaction_id = entry.get("transaction_id")
-    relative = entry.get("relative")
-    slot = entry.get("slot")
-    return (
-        transaction_id if isinstance(transaction_id, str) else None,
-        str(entry["path"]),
-        relative if isinstance(relative, str) else None,
-        slot if isinstance(slot, str) else None,
-    )
-
-
-def _conflict_delivery_identity_key(
-    entry: dict[str, object],
-) -> Optional[tuple[int, int]]:
-    identity = entry.get("identity")
-    if (
-        isinstance(identity, list)
-        and len(identity) == 2
-        and all(type(value) is int for value in identity)
-    ):
-        return identity[0], identity[1]
-    return None
-
-
-def _merge_conflict_delivery_entry(
-    existing: dict[str, object],
-    incoming: dict[str, object],
-) -> None:
-    existing_identity = _conflict_delivery_identity_key(existing)
-    incoming_identity = _conflict_delivery_identity_key(incoming)
-    if (
-        existing_identity != incoming_identity
-        or existing_identity is None
-        and existing.get("hash") != incoming.get("hash")
-    ):
-        existing["unresolved"] = True
-        return
-    old_role = existing.get("role")
-    new_role = incoming.get("role")
-    if (
-        old_role == "original_reference"
-        and new_role == "preserved_edit"
-        or old_role == "current_reference"
-        and new_role == "current_edit"
-        or old_role == "unknown"
-        and new_role != "unknown"
-    ):
-        existing["role"] = new_role
-    if existing.get("retained_root") is None and isinstance(
-        incoming.get("retained_root"),
-        str,
-    ):
-        existing["retained_root"] = incoming["retained_root"]
 
 
 def _stage_conflict_delivery(
     prefix: Path,
     pending: Path,
     paths: list[Path],
-    *,
-    transaction_id: Optional[str] = None,
-    roles: Optional[Mapping[Path, tuple[str, Optional[str]]]] = None,
-    old_files: Optional[dict[str, str]] = None,
 ) -> list[dict[str, object]]:
-    if transaction_id is None:
-        transaction_id = _conflict_transaction_id(pending)
-    role_map = roles or {}
     entries: list[dict[str, object]] = []
-    staged_by_logical_key: dict[
-        tuple[Optional[str], str, Optional[str], Optional[str]],
-        dict[str, object],
-    ] = {}
+    seen: set[tuple[str, Optional[str], str]] = set()
     for path in paths:
         valid = _validated_preserved_path(prefix, path)
         if valid is None:
             continue
-        with valid.open("rb") as stream:
-            raw = stream.read()
-            identity = _conflict_delivery_identity(os.fstat(stream.fileno()))
+        raw = valid.read_bytes()
         relative: Optional[str] = None
         if valid.is_relative_to(pending):
             relative = valid.relative_to(pending).as_posix()
-        role, slot = role_map.get(path, ("preserved_edit", None))
-        raw_hash = digest(raw)
-        expected = old_files.get(slot) if old_files is not None and slot else None
-        if expected is not None and raw_hash != expected:
-            if role == "original_reference":
-                role = "preserved_edit"
-            elif role == "current_reference":
-                role = "current_edit"
         entry: dict[str, object] = {
             "path": str(valid),
             "relative": relative,
-            "hash": raw_hash,
-            "transaction_id": transaction_id,
-            "retained_root": None,
-            "role": role,
-            "slot": slot,
-            "unresolved": False,
-            "identity": identity,
+            "hash": digest(raw),
         }
-        logical_key = _conflict_delivery_logical_key(entry)
-        previous = staged_by_logical_key.get(logical_key)
-        if previous is not None:
-            _merge_conflict_delivery_entry(previous, entry)
-        else:
-            staged_by_logical_key[logical_key] = entry
-            entries.append(entry)
+        key = _conflict_delivery_entry_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
     if not entries:
         return []
     existing = _read_conflict_delivery_entries(
@@ -3144,26 +2931,10 @@ def _stage_conflict_delivery(
         CONFLICT_DELIVERY_PENDING_RECORD,
         "冲突待提示记录",
     )
-    merged: list[dict[str, object]] = []
-    merged_by_logical_key: dict[
-        tuple[Optional[str], str, Optional[str], Optional[str]],
-        dict[str, object],
-    ] = {}
-    for entry in existing:
-        logical_key = _conflict_delivery_logical_key(entry)
-        previous = merged_by_logical_key.get(logical_key)
-        if previous is not None:
-            _merge_conflict_delivery_entry(previous, entry)
-        else:
-            merged_by_logical_key[logical_key] = entry
-            merged.append(entry)
+    merged = list(existing)
+    known = {_conflict_delivery_entry_key(entry) for entry in merged}
     for entry in entries:
-        logical_key = _conflict_delivery_logical_key(entry)
-        previous = merged_by_logical_key.get(logical_key)
-        if previous is not None:
-            _merge_conflict_delivery_entry(previous, entry)
-        else:
-            merged_by_logical_key[logical_key] = entry
+        if _conflict_delivery_entry_key(entry) not in known:
             merged.append(entry)
     _write_conflict_delivery_entries(
         prefix,
@@ -3173,150 +2944,6 @@ def _stage_conflict_delivery(
         "冲突待提示记录",
     )
     return entries
-
-
-def _delivery_slot_and_role(
-    path: Path,
-    *,
-    prefix: Path,
-    pending: Path,
-    old_files: dict[str, str],
-    role_hint: Optional[str] = None,
-) -> tuple[Optional[str], str]:
-    path_rel: Optional[Path] = None
-    if path.is_relative_to(prefix):
-        path_rel = path.relative_to(prefix)
-    elif path.is_relative_to(pending):
-        path_rel = path.relative_to(pending)
-    slot: Optional[str] = None
-    if (
-        path_rel == LAUNCHER
-        or path == prefix / LAUNCHER
-        or path.name == LAUNCHER.name
-        and path.parent.name != BASE.name
-    ):
-        slot = LAUNCHER.as_posix()
-    elif path.is_relative_to(pending):
-        rel = path.relative_to(pending)
-        if rel.is_relative_to(Path(".preserved-concurrent-edit")):
-            rel = rel.relative_to(Path(".preserved-concurrent-edit"))
-        candidate_slot = rel.as_posix()
-        if candidate_slot in old_files:
-            slot = candidate_slot
-    if slot is None and path_rel is not None and path_rel.as_posix() in old_files:
-        slot = path_rel.as_posix()
-    if role_hint is not None:
-        return slot, role_hint
-    if slot is None:
-        return None, "preserved_edit"
-    expected = old_files.get(slot)
-    if expected is None:
-        return slot, "preserved_edit"
-    actual = _validated_preserved_path(prefix, path)
-    if actual is None:
-        return slot, "preserved_edit"
-    current = path == prefix / Path(slot)
-    if digest(actual.read_bytes()) == expected:
-        return slot, "current_reference" if current else "original_reference"
-    return slot, "current_edit" if current else "preserved_edit"
-
-
-def _conflict_delivery_sources(
-    prefix: Path,
-    pending: Path,
-    old_files: dict[str, str],
-    external_preserved: list[Path] | tuple[Path, ...],
-    preserved_sources: list[Path] | tuple[Path, ...],
-) -> tuple[list[Path], dict[Path, tuple[str, Optional[str]]]]:
-    paths: list[Path] = []
-    roles: dict[Path, tuple[str, Optional[str]]] = {}
-
-    def add(path: Path, role_hint: Optional[str] = None) -> None:
-        if not regular(path):
-            return
-        slot, role = _delivery_slot_and_role(
-            path,
-            prefix=prefix,
-            pending=pending,
-            old_files=old_files,
-            role_hint=role_hint,
-        )
-        if path not in paths:
-            paths.append(path)
-        roles[path] = (role, slot)
-
-    for path in external_preserved:
-        add(path)
-    for path in preserved_sources:
-        add(path, "original_reference")
-    conflict_root = pending / ".preserved-concurrent-edit"
-    if exists(conflict_root):
-        for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
-            for filename in sorted(filenames):
-                candidate = Path(root_dir) / filename
-                if (
-                    candidate.parent == conflict_root
-                    and filename
-                    in {
-                        EXTERNAL_PRESERVED_RECORD,
-                        EXTERNAL_PRESERVED_TEMP_RECORD,
-                        HISTORICAL_EXTERNAL_PRESERVED_RECORD,
-                        HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
-                        HISTORICAL_EXTERNAL_PENDING_RECORD,
-                        HISTORICAL_EXTERNAL_PENDING_TEMP_RECORD,
-                        HISTORICAL_EXTERNAL_REPORTED_RECORD,
-                        HISTORICAL_EXTERNAL_REPORTED_TEMP_RECORD,
-                    }
-                ):
-                    continue
-                add(candidate)
-    live_launcher = prefix / LAUNCHER
-    if exists(live_launcher):
-        add(live_launcher)
-    return paths, roles
-
-
-def _conflict_transaction_id(pending: Path) -> str:
-    journal_path = pending / JOURNAL
-    try:
-        journal = _parse_journal(pending)
-    except (OSError, InstallError, UnicodeError):
-        journal = None
-    if journal is not None and journal.backup_id is not None:
-        return journal.backup_id
-    if regular(journal_path):
-        return digest(journal_path.read_bytes())
-    return digest(os.fsencode(pending.resolve(strict=False)))
-
-
-def _bind_conflict_delivery_destination(
-    prefix: Path,
-    pending: Path,
-    destination: Path,
-    transaction_id: str,
-) -> None:
-    entries = _read_conflict_delivery_entries(
-        prefix,
-        CONFLICT_DELIVERY_PENDING_RECORD,
-        "冲突待提示记录",
-    )
-    changed = False
-    for entry in entries:
-        if (
-            entry.get("transaction_id") == transaction_id
-            and isinstance(entry.get("relative"), str)
-            and entry.get("retained_root") != str(destination)
-        ):
-            entry["retained_root"] = str(destination)
-            changed = True
-    if changed:
-        _write_conflict_delivery_entries(
-            prefix,
-            CONFLICT_DELIVERY_PENDING_RECORD,
-            CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
-            entries,
-            "冲突待提示记录",
-        )
 
 
 def _retained_conflict_roots(prefix: Path) -> list[Path]:
@@ -3356,128 +2983,27 @@ def _retained_conflict_roots(prefix: Path) -> list[Path]:
     return roots
 
 
-def _resolve_owned_conflict_delivery_path(
-    resolved: Path,
-    entry: dict[str, object],
-    expected_hash: str,
-) -> Optional[Path]:
-    stored_identity = entry.get("identity")
-    if isinstance(stored_identity, list):
-        if stored_identity != _conflict_delivery_file_identity(resolved):
-            return None
-        if _matches_file_digest(resolved, expected_hash):
-            return resolved
-        if entry.get("role") in {
-            "current_edit",
-            "preserved_edit",
-            "original_reference",
-            "current_reference",
-        }:
-            return resolved
-        return None
-    return resolved if _matches_file_digest(resolved, expected_hash) else None
-
-
 def _resolve_conflict_delivery_entry(
     prefix: Path,
     entry: dict[str, object],
 ) -> Optional[Path]:
     expected_hash = str(entry["hash"])
     original = Path(str(entry["path"]))
-    transaction_id = entry.get("transaction_id")
-    retained_root_raw = entry.get("retained_root")
-    relative_raw = entry.get("relative")
     if (
-        transaction_id != "legacy"
-        and entry.get("unresolved") is True
+        (resolved := _validated_preserved_path(prefix, original)) is not None
+        and _matches_file_digest(resolved, expected_hash)
     ):
-        return None
-    if (
-        isinstance(transaction_id, str)
-        and transaction_id != "legacy"
-        and retained_root_raw is None
-        and isinstance(relative_raw, str)
-    ):
-        return None
-    if (
-        isinstance(transaction_id, str)
-        and isinstance(retained_root_raw, str)
-        and isinstance(relative_raw, str)
-    ):
-        retained_root = Path(retained_root_raw)
-        relative = Path(relative_raw)
-        if (
-            not retained_root.is_absolute()
-            or ".." in retained_root.parts
-            or not retained_root.is_relative_to(prefix)
-            or relative.is_absolute()
-            or ".." in relative.parts
-        ):
-            return None
-        candidate = retained_root / relative
-        resolved = _validated_preserved_path(prefix, candidate)
-        if resolved is None:
-            return None
-        return _resolve_owned_conflict_delivery_path(
-            resolved,
-            entry,
-            expected_hash,
-        )
-    resolved = _validated_preserved_path(prefix, original)
-    if resolved is not None and transaction_id != "legacy":
-        return _resolve_owned_conflict_delivery_path(
-            resolved,
-            entry,
-            expected_hash,
-        )
-    if resolved is not None and _matches_file_digest(resolved, expected_hash):
         return resolved
-    if isinstance(transaction_id, str) and transaction_id != "legacy":
-        return None
+    relative_raw = entry["relative"]
     if not isinstance(relative_raw, str) or not relative_raw:
         return None
     relative = Path(relative_raw)
-    matches: list[Path] = []
     for retained_root in _retained_conflict_roots(prefix):
         candidate = retained_root / relative
         resolved = _validated_preserved_path(prefix, candidate)
         if resolved is not None and _matches_file_digest(resolved, expected_hash):
-            if resolved not in matches:
-                matches.append(resolved)
-    return matches[0] if len(matches) == 1 else None
-
-
-def _conflict_delivery_role_label(
-    entry: dict[str, object],
-    *,
-    hash_matches: bool = True,
-) -> str:
-    role = entry.get("role")
-    if role == "current_edit":
-        return (
-            "本轮现行启动器编辑"
-            if hash_matches
-            else "登记后继续更新的本轮现行启动器编辑"
-        )
-    if role == "preserved_edit":
-        return (
-            "本轮已保留编辑"
-            if hash_matches
-            else "登记后继续更新的本轮已保留编辑"
-        )
-    if role == "original_reference":
-        return (
-            "原始清单参考副本"
-            if hash_matches
-            else "登记后继续更新的本轮已保留编辑"
-        )
-    if role == "current_reference":
-        return (
-            "现行原始清单副本"
-            if hash_matches
-            else "登记后继续更新的本轮现行启动器编辑"
-        )
-    return "冲突相关副本"
+            return resolved
+    return None
 
 
 def _replay_conflict_deliveries(prefix: Path) -> None:
@@ -3530,18 +3056,6 @@ def _replay_conflict_deliveries(prefix: Path) -> None:
             continue
         resolved = _resolve_conflict_delivery_entry(prefix, entry)
         if resolved is None:
-            if (
-                entry.get("transaction_id") != "legacy"
-                and entry.get("unresolved") is not True
-            ):
-                entry["unresolved"] = True
-                _write_conflict_delivery_entries(
-                    prefix,
-                    CONFLICT_DELIVERY_PENDING_RECORD,
-                    CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
-                    pending,
-                    "冲突待提示记录",
-                )
             print(
                 "冲突归档原路径已移动且未找到匹配副本，已保留索引待人工核对：{}".format(
                     entry["path"]
@@ -3552,16 +3066,7 @@ def _replay_conflict_deliveries(prefix: Path) -> None:
             unresolved.append(entry)
             continue
         print(
-            "{}已保留至：{}".format(
-                _conflict_delivery_role_label(
-                    entry,
-                    hash_matches=_matches_file_digest(
-                        resolved,
-                        str(entry["hash"]),
-                    ),
-                ),
-                resolved,
-            ),
+            "本轮冲突的另一份编辑已保留至：{}".format(resolved),
             file=sys.stderr,
             flush=True,
         )
@@ -5401,7 +4906,6 @@ def retire_change(
     backup_id: Optional[str] = None,
     phase: Optional[str] = None,
     extra_unknown: tuple[str, ...] = (),
-    conflict_delivery_id: Optional[str] = None,
 ):
     journal_obj = _Journal(
         old_files=old_files,
@@ -5409,11 +4913,6 @@ def retire_change(
         staged_launcher=staged_launcher,
         backup_launcher=backup_launcher,
         backup_id=backup_id,
-    )
-    delivery_transaction_id = (
-        conflict_delivery_id
-        if conflict_delivery_id is not None
-        else _conflict_transaction_id(pending)
     )
     launcher_issue: Optional[str] = None
     if not keep_backup and phase in {"installed", "recovered"}:
@@ -5455,24 +4954,9 @@ def retire_change(
             )
         backup_name = f"{BACKUP_PREFIX}{backup_id}" if backup_id is not None else (BACKUP_PREFIX + uuid.uuid4().hex)
         destination = backup_directory(prefix) / backup_name
-        _bind_conflict_delivery_destination(
-            prefix,
-            pending,
-            destination,
-            delivery_transaction_id,
-        )
         rename_exclusive(pending, destination)
     elif unknown:
-        destination = _move_to_preserved(
-            prefix,
-            pending,
-            before_move=lambda target: _bind_conflict_delivery_destination(
-                prefix,
-                pending,
-                target,
-                delivery_transaction_id,
-            ),
-        )
+        destination = _move_to_preserved(prefix, pending)
         if phase == "uninstalled":
             extra_issue = _cleanup_staged_launcher(prefix, journal_obj, record_retry=True)
             if extra_issue is not None and extra_issue not in unknown:
@@ -5486,12 +4970,6 @@ def retire_change(
         destination = (prefix / BASE) / f"{CLEANUP_PREFIX}{phase_tag}{uuid.uuid4().hex}"
         # Moving the whole directory is the commit point. Cleanup can be interrupted
         # without leaving a half-written recovery record in the installation.
-        _bind_conflict_delivery_destination(
-            prefix,
-            pending,
-            destination,
-            delivery_transaction_id,
-        )
         rename_exclusive(pending, destination)
         if phase == "uninstalled":
             launcher_issue = _cleanup_staged_launcher(prefix, journal_obj, record_retry=True)
@@ -7193,10 +6671,7 @@ def _collect_preserved_concurrent_targets(
                         missing_safely = False
             if missing_safely:
                 print(
-                    "{}历史冲突归档已不在原位置，按用户已处理状态确认：{}".format(
-                        "先前已提示的"
-                        if historical_path in reported_paths
-                        else "待提示的",
+                    "先前已提示的历史冲突归档已不在原位置，视为用户已处理：{}".format(
                         historical_path
                     ),
                     file=sys.stderr,
@@ -7275,22 +6750,31 @@ def _raise_recovered_concurrent_abort(
     external_preserved: tuple[Path, ...] = (),
     preserved_sources: tuple[Path, ...] = (),
 ) -> None:
-    conflict_delivery_id = _conflict_transaction_id(pending)
-    conflict_delivery_paths, delivery_roles = _conflict_delivery_sources(
-        prefix,
-        pending,
-        old_files,
-        external_preserved,
-        preserved_sources,
-    )
-    _stage_conflict_delivery(
-        prefix,
-        pending,
-        conflict_delivery_paths,
-        transaction_id=conflict_delivery_id,
-        roles=delivery_roles,
-        old_files=old_files,
-    )
+    conflict_delivery_paths: list[Path] = list(external_preserved)
+    conflict_delivery_paths.extend(preserved_sources)
+    conflict_root = pending / ".preserved-concurrent-edit"
+    if exists(conflict_root):
+        for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
+            for filename in sorted(filenames):
+                candidate = Path(root_dir) / filename
+                if (
+                    candidate.parent == conflict_root
+                    and filename
+                    in {
+                        EXTERNAL_PRESERVED_RECORD,
+                        EXTERNAL_PRESERVED_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_PRESERVED_RECORD,
+                        HISTORICAL_EXTERNAL_PRESERVED_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_PENDING_RECORD,
+                        HISTORICAL_EXTERNAL_PENDING_TEMP_RECORD,
+                        HISTORICAL_EXTERNAL_REPORTED_RECORD,
+                        HISTORICAL_EXTERNAL_REPORTED_TEMP_RECORD,
+                    }
+                ):
+                    continue
+                if regular(candidate):
+                    conflict_delivery_paths.append(candidate)
+    _stage_conflict_delivery(prefix, pending, conflict_delivery_paths)
     retired_dest = retire_change(
         prefix,
         pending,
@@ -7300,7 +6784,6 @@ def _raise_recovered_concurrent_abort(
         backup_launcher=journal.backup_launcher,
         backup_id=journal.backup_id,
         phase="recovered",
-        conflict_delivery_id=conflict_delivery_id,
     )
     _replay_conflict_deliveries(prefix)
     archived_files: list[str] = []
@@ -7309,7 +6792,6 @@ def _raise_recovered_concurrent_abort(
         if exists(conflict_root):
             for root_dir, _, filenames in os.walk(conflict_root, followlinks=False):
                 for filename in sorted(filenames):
-                    candidate = Path(root_dir) / filename
                     if (
                         filename
                         in {
@@ -7325,56 +6807,18 @@ def _raise_recovered_concurrent_abort(
                         and Path(root_dir) == conflict_root
                     ):
                         continue
-                    _, role = _delivery_slot_and_role(
-                        candidate,
-                        prefix=prefix,
-                        pending=retired_dest,
-                        old_files=old_files,
-                    )
-                    if role == "original_reference":
-                        continue
-                    archived_files.append(str(candidate))
+                    archived_files.append(str(Path(root_dir) / filename))
         for ext_path in _read_external_preserved_records(prefix, retired_dest):
             ext_str = str(ext_path)
-            _, role = _delivery_slot_and_role(
-                ext_path,
-                prefix=prefix,
-                pending=retired_dest,
-                old_files=old_files,
-            )
-            if (
-                role != "original_reference"
-                and ext_str not in archived_files
-                and exists(ext_path)
-            ):
+            if ext_str not in archived_files and exists(ext_path):
                 archived_files.append(ext_str)
     for ext_path in external_preserved:
         ext_str = str(ext_path)
-        _, role = _delivery_slot_and_role(
-            ext_path,
-            prefix=prefix,
-            pending=pending,
-            old_files=old_files,
-        )
-        if (
-            role != "original_reference"
-            and ext_str not in archived_files
-            and exists(ext_path)
-        ):
+        if ext_str not in archived_files and exists(ext_path):
             archived_files.append(ext_str)
     for src_arch in preserved_sources:
         src_str = str(src_arch)
-        _, role = _delivery_slot_and_role(
-            src_arch,
-            prefix=prefix,
-            pending=pending,
-            old_files=old_files,
-        )
-        if (
-            role != "original_reference"
-            and src_str not in archived_files
-            and exists(src_arch)
-        ):
+        if src_str not in archived_files and exists(src_arch):
             archived_files.append(src_str)
     archived_files.sort()
     if archived_files:
@@ -8585,11 +8029,6 @@ def _has_recoverable_windows_state(prefix: Path) -> bool:
         return False
     if (
         exists(base / TRANSACTION)
-        or regular(
-            base
-            / PRESERVED_DIR
-            / CONFLICT_DELIVERY_PENDING_RECORD
-        )
         or _has_pending_install_marker(prefix)
         or _is_valid_committed_marker(base / COMMITTED_MARKER)
     ):

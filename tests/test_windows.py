@@ -13,7 +13,6 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from daily_fortune import __version__
-from scripts import manage_install
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIEW_ARGS = ("--date", "2026-11-08", "--plain")
@@ -420,56 +419,6 @@ raise SystemExit(manage_install.main())
         self.assertTrue((self.installation / "state" / "user-id").is_file())
         self.assertFalse((self.local_data / "daily-fortune").exists())
         self.manage("uninstall", "-Prefix", self.installation)
-
-    def test_install_replays_conflict_delivery_before_refusing_existing_install(self):
-        self.manage("install")
-        launcher = self.installation / "bin" / "daily-fortune.cmd"
-        current = launcher.read_bytes()
-        archive = (
-            self.installation
-            / manage_install.PRESERVED_DIR
-            / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
-            / manage_install.LAUNCHER
-        )
-        archive.parent.mkdir(parents=True)
-        archive.write_bytes(current + b"\r\nREM preserved current edit\r\n")
-        entry = {
-            "path": str(archive),
-            "relative": None,
-            "hash": manage_install.digest(archive.read_bytes()),
-            "transaction_id": "b" * 32,
-            "retained_root": str(archive.parent.parent),
-            "role": "preserved_edit",
-            "slot": manage_install.LAUNCHER.as_posix(),
-        }
-        manage_install._write_conflict_delivery_entries(
-            self.installation,
-            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
-            manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
-            [entry],
-            "冲突待提示记录",
-        )
-
-        result = self.manage("install", expected_exit=1)
-
-        self.assertIn(str(archive), result.stderr)
-        self.assertIn("本轮已保留编辑", result.stderr)
-        self.assertIn("安装失败", result.stderr)
-        delivery_root = self.installation / manage_install.PRESERVED_DIR
-        self.assertFalse(
-            (
-                delivery_root
-                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
-            ).exists()
-        )
-        self.assertFalse(
-            (
-                delivery_root
-                / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD
-            ).exists()
-        )
-        self.assertTrue(launcher.is_file())
-        self.assertTrue(archive.is_file())
 
     def test_launcher_restores_console_codepage(self):
         probe = subprocess.run(

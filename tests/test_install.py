@@ -2120,7 +2120,8 @@ raise SystemExit(manage_install.main())
             )
 
         self.assertIn(str(historical), output.getvalue())
-        self.assertIn("视为用户已处理", output.getvalue())
+        self.assertIn("待提示的历史冲突归档", output.getvalue())
+        self.assertIn("按用户已处理状态确认", output.getvalue())
         self.assertTrue(relocated.is_file())
         self.assertFalse(concurrent)
         self.assertEqual(
@@ -2229,6 +2230,12 @@ raise SystemExit(manage_install.main())
             (prefix / manage_install.BASE).parent
             / f"{manage_install.PRESERVED_PREFIX}{'7' * 32}"
         )
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retained,
+            str(staged[0]["transaction_id"]),
+        )
         retained.parent.mkdir(parents=True, exist_ok=True)
         pending.rename(retained)
         relocated_internal = retained / ".preserved-concurrent-edit" / manage_install.LAUNCHER
@@ -2249,6 +2256,724 @@ raise SystemExit(manage_install.main())
             (delivery_root / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD).exists()
         )
 
+    def test_retire_change_binds_conflict_delivery_before_move(self):
+        self.manage("install")
+        old_files = manage_install.check_installation(self.prefix)
+        backup_id = "f" * 32
+        pending = self.base / manage_install.TRANSACTION
+        with manage_install.prepare_change(
+            self.prefix,
+            old_files=old_files,
+            new_files=old_files,
+            backup_id=backup_id,
+        ) as draft:
+            manage_install.rename_exclusive(draft, pending)
+        conflict_root = pending / ".preserved-concurrent-edit"
+        source = conflict_root / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"retire-bound current edit\n")
+        staged = manage_install._stage_conflict_delivery(
+            self.prefix,
+            pending,
+            [source],
+            transaction_id=backup_id,
+            roles={
+                source: (
+                    "preserved_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        self.assertEqual(len(staged), 1)
+
+        destination = manage_install.retire_change(
+            self.prefix,
+            pending,
+            old_files=old_files,
+            new_files=old_files,
+            backup_id=backup_id,
+            phase="recovered",
+        )
+        self.assertFalse(pending.exists())
+        entries = manage_install._read_conflict_delivery_entries(
+            self.prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["transaction_id"], backup_id)
+        self.assertEqual(entries[0]["retained_root"], str(destination))
+        resolved = manage_install._resolve_conflict_delivery_entry(
+            self.prefix,
+            entries[0],
+        )
+        self.assertEqual(
+            resolved,
+            destination
+            / ".preserved-concurrent-edit"
+            / manage_install.LAUNCHER,
+        )
+
+    def test_conflict_delivery_rebinds_before_fallback_move(self):
+        prefix = self.root / "delivery-rebind-fallback"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"delivery survives fallback destination\n")
+        transaction_id = "f" * 32
+        manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id=transaction_id,
+            roles={
+                source: (
+                    "preserved_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        target_root = prefix / "same-device-preserved"
+        fallback_root = prefix / "fallback-preserved"
+        target_root.mkdir()
+        fallback_root.mkdir()
+        attempts: list[Path] = []
+
+        def move_once_then_fallback(src, destination):
+            attempts.append(destination)
+            if len(attempts) == 1:
+                raise OSError(errno.EXDEV, "cross-device move")
+            src.rename(destination)
+
+        with (
+            patch.object(
+                manage_install,
+                "preserved_directory",
+                return_value=target_root,
+            ),
+            patch.object(
+                manage_install,
+                "_fallback_preserved_directory",
+                return_value=fallback_root,
+            ),
+            patch.object(
+                manage_install,
+                "rename_exclusive",
+                side_effect=move_once_then_fallback,
+            ),
+        ):
+            destination = manage_install._move_to_preserved(
+                prefix,
+                pending,
+                before_move=lambda target: (
+                    manage_install._bind_conflict_delivery_destination(
+                        prefix,
+                        pending,
+                        target,
+                        transaction_id,
+                    )
+                ),
+            )
+
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].parent, target_root)
+        self.assertEqual(destination.parent, fallback_root)
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertEqual(entries[0]["retained_root"], str(destination))
+        self.assertEqual(
+            manage_install._resolve_conflict_delivery_entry(
+                prefix,
+                entries[0],
+            ),
+            destination / source.relative_to(pending),
+        )
+
+    def test_conflict_delivery_does_not_claim_same_hash_from_older_transaction(self):
+        prefix = self.root / "same-hash-other-transaction"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        raw = b"same bytes in two distinct transactions\n"
+        source.write_bytes(raw)
+        txid = "b" * 32
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id=txid,
+            roles={
+                source: (
+                    "preserved_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        self.assertEqual(len(staged), 1)
+        retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'c' * 32}"
+        )
+        old_retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'d' * 32}"
+        )
+        old_match = old_retained / source.relative_to(pending)
+        old_match.parent.mkdir(parents=True)
+        old_match.write_bytes(raw)
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retained,
+            txid,
+        )
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        pending.rename(retained)
+        current = retained / source.relative_to(pending)
+
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        self.assertIn(str(current), output.getvalue())
+        self.assertNotIn(str(old_match), output.getvalue())
+
+        modified_prefix = self.root / "same-hash-modified-current"
+        modified_pending = (
+            modified_prefix / manage_install.BASE / manage_install.TRANSACTION
+        )
+        modified_source = (
+            modified_pending
+            / ".preserved-concurrent-edit"
+            / manage_install.LAUNCHER
+        )
+        modified_source.parent.mkdir(parents=True)
+        modified_source.write_bytes(raw)
+        modified_txid = "f" * 32
+        manage_install._stage_conflict_delivery(
+            modified_prefix,
+            modified_pending,
+            [modified_source],
+            transaction_id=modified_txid,
+            roles={
+                modified_source: (
+                    "preserved_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        current_retained = (
+            (modified_prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'0' * 32}"
+        )
+        historical_retained = (
+            (modified_prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'1' * 32}"
+        )
+        historical_match = (
+            historical_retained / modified_source.relative_to(modified_pending)
+        )
+        historical_match.parent.mkdir(parents=True)
+        historical_match.write_bytes(raw)
+        manage_install._bind_conflict_delivery_destination(
+            modified_prefix,
+            modified_pending,
+            current_retained,
+            modified_txid,
+        )
+        current_retained.parent.mkdir(parents=True, exist_ok=True)
+        modified_pending.rename(current_retained)
+        relocated = current_retained / modified_source.relative_to(modified_pending)
+        relocated.write_bytes(b"newer retained edit changed after staging\n")
+
+        modified_output = io.StringIO()
+        with redirect_stderr(modified_output):
+            manage_install._replay_conflict_deliveries(modified_prefix)
+        rendered = modified_output.getvalue()
+        self.assertIn(str(relocated), rendered)
+        self.assertNotIn(str(historical_match), rendered)
+        self.assertIn("登记后继续更新", rendered)
+        delivery_pending = (
+            modified_prefix
+            / manage_install.BASE
+            / manage_install.PRESERVED_DIR
+            / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+        )
+        self.assertFalse(delivery_pending.exists())
+
+    def test_unbound_v2_delivery_does_not_scan_same_hash_older_transaction(self):
+        prefix = self.root / "unbound-v2-delivery"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        raw = b"unbound same hash v2 edit\n"
+        source.write_bytes(raw)
+        old_retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'2' * 32}"
+        )
+        old_match = old_retained / source.relative_to(pending)
+        old_match.parent.mkdir(parents=True)
+        old_match.write_bytes(raw)
+        entry = {
+            "path": str(source),
+            "relative": source.relative_to(pending).as_posix(),
+            "hash": manage_install.digest(raw),
+            "transaction_id": "3" * 32,
+            "retained_root": None,
+            "role": "preserved_edit",
+            "slot": manage_install.LAUNCHER.as_posix(),
+        }
+        manage_install._write_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+            [entry],
+            "冲突待提示记录",
+        )
+        self.assertIsNone(
+            manage_install._resolve_conflict_delivery_entry(prefix, entry)
+        )
+        pending.rename(prefix / "untracked-retired")
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        self.assertNotIn(str(old_match), output.getvalue())
+        self.assertIn("未找到匹配副本", output.getvalue())
+        self.assertTrue(
+            (
+                prefix
+                / manage_install.BASE
+                / manage_install.PRESERVED_DIR
+                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            ).is_file()
+        )
+
+    def test_conflict_delivery_uses_roles_for_original_current_and_preserved_edits(self):
+        prefix = self.root / "conflict-delivery-roles"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        conflict_root = pending / ".preserved-concurrent-edit"
+        original = conflict_root / manage_install.LAUNCHER
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"#!/bin/sh\necho receipt original\n")
+        external = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'e' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        external.parent.mkdir(parents=True)
+        external.write_bytes(b"#!/bin/sh\necho external saved edit\n")
+        live = prefix / manage_install.LAUNCHER
+        live.write_bytes(b"#!/bin/sh\necho live saved edit\n")
+        old_files = {
+            manage_install.LAUNCHER.as_posix(): manage_install.digest(
+                original.read_bytes()
+            )
+        }
+        record = conflict_root / manage_install.EXTERNAL_PRESERVED_RECORD
+        record.write_text(json.dumps([str(external)]), encoding="utf-8")
+
+        paths, roles = manage_install._conflict_delivery_sources(
+            prefix,
+            pending,
+            old_files,
+            [external],
+            [original],
+        )
+        self.assertNotIn(record, paths)
+        self.assertEqual(
+            roles[original],
+            ("original_reference", manage_install.LAUNCHER.as_posix()),
+        )
+        self.assertEqual(
+            roles[external],
+            ("preserved_edit", manage_install.LAUNCHER.as_posix()),
+        )
+        self.assertEqual(
+            roles[live],
+            ("current_edit", manage_install.LAUNCHER.as_posix()),
+        )
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            paths,
+            transaction_id="c" * 32,
+            roles=roles,
+        )
+        retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'d' * 32}"
+        )
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retained,
+            "c" * 32,
+        )
+        pending.rename(retained)
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        rendered = output.getvalue()
+        self.assertIn("原始清单参考副本", rendered)
+        self.assertIn("本轮已保留编辑", rendered)
+        self.assertIn("本轮现行启动器编辑", rendered)
+        self.assertIn(str(external), rendered)
+        self.assertIn(str(live), rendered)
+        self.assertIn(
+            str(
+                retained
+                / ".preserved-concurrent-edit"
+                / manage_install.LAUNCHER
+            ),
+            rendered,
+        )
+        self.assertEqual(len(staged), 3)
+
+    def test_conflict_delivery_tracks_reference_files_that_become_edits(self):
+        prefix = self.root / "reference-becomes-edit"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        conflict_root = pending / ".preserved-concurrent-edit"
+        original = conflict_root / manage_install.LAUNCHER
+        original.parent.mkdir(parents=True)
+        manifest_content = b"#!/bin/sh\necho manifest receipt\n"
+        original.write_bytes(manifest_content)
+        live = prefix / manage_install.LAUNCHER
+        live.parent.mkdir(parents=True)
+        live.write_bytes(manifest_content)
+        old_files = {
+            manage_install.LAUNCHER.as_posix(): manage_install.digest(
+                manifest_content
+            )
+        }
+        paths, roles = manage_install._conflict_delivery_sources(
+            prefix,
+            pending,
+            old_files,
+            [],
+            [original],
+        )
+        self.assertEqual(roles[original][0], "original_reference")
+        self.assertEqual(roles[live][0], "current_reference")
+
+        original.write_bytes(b"#!/bin/sh\necho changed before staging\n")
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            paths,
+            transaction_id="e" * 32,
+            roles=roles,
+            old_files=old_files,
+        )
+        staged_roles = {entry["path"]: entry["role"] for entry in staged}
+        self.assertEqual(staged_roles[str(original)], "preserved_edit")
+        self.assertEqual(staged_roles[str(live)], "current_reference")
+
+        retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'f' * 32}"
+        )
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retained,
+            "e" * 32,
+        )
+        pending.rename(retained)
+        live.write_bytes(b"#!/bin/sh\necho changed after staging\n")
+
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        rendered = output.getvalue()
+        self.assertIn(str(retained / original.relative_to(pending)), rendered)
+        self.assertIn(str(live), rendered)
+        self.assertIn("本轮已保留编辑", rendered)
+        self.assertIn("登记后继续更新的本轮现行启动器编辑", rendered)
+
+    def test_conflict_delivery_freezes_missing_exact_path_attribution(self):
+        prefix = self.root / "delivery-exact-path-freeze"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        pending.parent.mkdir(parents=True)
+        live = prefix / manage_install.LAUNCHER
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"original transaction edit\n")
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [live],
+            transaction_id="d" * 32,
+            roles={
+                live: (
+                    "current_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        self.assertEqual(len(staged), 1)
+        live.unlink()
+
+        first_output = io.StringIO()
+        with redirect_stderr(first_output):
+            manage_install._replay_conflict_deliveries(prefix)
+        self.assertIn("未找到匹配副本", first_output.getvalue())
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertTrue(entries[0]["unresolved"])
+
+        live.write_bytes(b"later transaction replacement\n")
+        second_output = io.StringIO()
+        with redirect_stderr(second_output):
+            manage_install._replay_conflict_deliveries(prefix)
+        rendered = second_output.getvalue()
+        self.assertIn("未找到匹配副本", rendered)
+        self.assertNotIn("已保留至", rendered)
+
+    def test_conflict_delivery_rejects_replaced_exact_path_identity(self):
+        prefix = self.root / "delivery-exact-path-identity"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        pending.parent.mkdir(parents=True)
+        live = prefix / manage_install.LAUNCHER
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b"transaction-owned launcher edit\n")
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [live],
+            transaction_id="c" * 32,
+            roles={
+                live: (
+                    "current_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        self.assertIsNotNone(staged[0]["identity"])
+        old = live.with_name(live.name + ".old")
+        replacement = live.with_name(live.name + ".replacement")
+        live.rename(old)
+        replacement.write_bytes(b"replacement from a later publisher\n")
+        replacement.rename(live)
+
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        rendered = output.getvalue()
+        self.assertIn("未找到匹配副本", rendered)
+        self.assertNotIn("已保留至", rendered)
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertTrue(entries[0]["unresolved"])
+
+    def test_conflict_delivery_rejects_replaced_retained_path_identity(self):
+        prefix = self.root / "delivery-retained-path-identity"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        raw = b"retained transaction edit\n"
+        source.write_bytes(raw)
+        staged = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id="e" * 32,
+            roles={
+                source: (
+                    "preserved_edit",
+                    manage_install.LAUNCHER.as_posix(),
+                )
+            },
+        )
+        self.assertIsNotNone(staged[0]["identity"])
+        retained = (
+            (prefix / manage_install.BASE).parent
+            / f"{manage_install.PRESERVED_PREFIX}{'f' * 32}"
+        )
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retained,
+            "e" * 32,
+        )
+        pending.rename(retained)
+        candidate = retained / source.relative_to(pending)
+        old = candidate.with_name(candidate.name + ".old")
+        replacement = candidate.with_name(candidate.name + ".replacement")
+        candidate.rename(old)
+        replacement.write_bytes(raw)
+        replacement.rename(candidate)
+
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        rendered = output.getvalue()
+        self.assertIn("未找到匹配副本", rendered)
+        self.assertNotIn("已保留至", rendered)
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertTrue(entries[0]["unresolved"])
+
+    def test_raise_conflict_reuses_one_delivery_transaction_id(self):
+        self.manage("install")
+        old_files = manage_install.check_installation(self.prefix)
+        backup_id = "f" * 32
+        pending = self.base / manage_install.TRANSACTION
+        with manage_install.prepare_change(
+            self.prefix,
+            old_files=old_files,
+            new_files=old_files,
+            backup_id=backup_id,
+        ) as draft:
+            manage_install.rename_exclusive(draft, pending)
+        conflict_root = pending / ".preserved-concurrent-edit"
+        source = conflict_root / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"transaction-owned conflict edit\n")
+        journal = manage_install._Journal(
+            old_files=old_files,
+            new_files=old_files,
+            backup_id=backup_id,
+        )
+        with (
+            patch.object(
+                manage_install,
+                "_conflict_transaction_id",
+                side_effect=["fixed-delivery-id", "mutated-delivery-id"],
+            ) as transaction_ids,
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(manage_install._ConcurrentModificationError),
+        ):
+            manage_install._raise_recovered_concurrent_abort(
+                self.prefix,
+                pending,
+                journal=journal,
+                old_files=old_files,
+                new_files=old_files,
+                concurrent_modified={self.prefix / manage_install.LAUNCHER},
+                preserved_sources=(source,),
+            )
+        self.assertEqual(transaction_ids.call_count, 1)
+
+    def test_conflict_delivery_restaging_keeps_first_file_identity(self):
+        prefix = self.root / "delivery-restaging-identity"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        source = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        source.parent.mkdir(parents=True)
+        original = b"first staged transaction edit\n"
+        source.write_bytes(original)
+        roles = {
+            source: (
+                "preserved_edit",
+                manage_install.LAUNCHER.as_posix(),
+            )
+        }
+        transaction_id = "d" * 32
+        first = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id=transaction_id,
+            roles=roles,
+        )
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            prefix / "stale-retained-root",
+            transaction_id,
+        )
+        source.write_bytes(b"in-place continued transaction edit\n")
+        second = manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id=transaction_id,
+            roles=roles,
+        )
+        self.assertEqual(second[0]["identity"], first[0]["identity"])
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(entries[0]["unresolved"])
+
+        old = source.with_name(source.name + ".old")
+        replacement = source.with_name(source.name + ".replacement")
+        source.rename(old)
+        replacement.write_bytes(original)
+        replacement.rename(source)
+        manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [source],
+            transaction_id=transaction_id,
+            roles=roles,
+        )
+        entries = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0]["unresolved"])
+        self.assertEqual(entries[0]["identity"], first[0]["identity"])
+
+    def test_changed_preserved_source_remains_in_final_conflict_paths(self):
+        prefix = self.root / "delivery-final-source-path"
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        pending.parent.mkdir(parents=True)
+        source = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"changed preserved source\n")
+        old_files = {
+            manage_install.LAUNCHER.as_posix(): manage_install.digest(
+                b"manifest launcher bytes\n"
+            )
+        }
+        journal = manage_install._Journal(
+            old_files=old_files,
+            new_files=old_files,
+            backup_id="b" * 32,
+        )
+        with (
+            patch.object(manage_install, "retire_change", return_value=None),
+            patch.object(manage_install, "_replay_conflict_deliveries"),
+            self.assertRaises(manage_install._ConcurrentModificationError) as raised,
+        ):
+            manage_install._raise_recovered_concurrent_abort(
+                prefix,
+                pending,
+                journal=journal,
+                old_files=old_files,
+                new_files=old_files,
+                concurrent_modified={prefix / manage_install.LAUNCHER},
+                preserved_sources=(source,),
+            )
+        self.assertIn(str(source), str(raised.exception))
+
     def test_conflict_delivery_crash_after_reported_delete_replays_pending(self):
         prefix = self.root / "conflict-delivery-reported-crash"
         pending = prefix / manage_install.BASE / manage_install.TRANSACTION
@@ -2264,6 +2989,12 @@ raise SystemExit(manage_install.main())
         retired = (
             (prefix / manage_install.BASE).parent
             / f"{manage_install.PRESERVED_PREFIX}{'d' * 32}"
+        )
+        manage_install._bind_conflict_delivery_destination(
+            prefix,
+            pending,
+            retired,
+            str(staged[0]["transaction_id"]),
         )
         retired.parent.mkdir(parents=True, exist_ok=True)
         pending.rename(retired)
@@ -2451,6 +3182,12 @@ raise SystemExit(manage_install.main())
                 / manage_install.BACKUPS
                 / f"{manage_install.PRESERVED_PREFIX}{'b' * 32}"
             )
+            manage_install._bind_conflict_delivery_destination(
+                prefix,
+                pending,
+                retained,
+                str(staged[0]["transaction_id"]),
+            )
             retained.parent.mkdir(parents=True)
             pending.rename(retained)
 
@@ -2464,6 +3201,116 @@ raise SystemExit(manage_install.main())
             self.assertEqual(relocated.read_bytes(), b"windows current edit\n")
         finally:
             manage_install.BASE = old_base
+
+    def test_windows_recoverable_state_includes_conflict_delivery_pending(self):
+        prefix = self.root / "win-delivery-pending"
+        prefix.mkdir()
+        (prefix / manage_install.LOCK_NAME).write_bytes(b"")
+        (prefix / manage_install.PRESERVED_DIR).mkdir()
+        pending = (
+            prefix
+            / manage_install.PRESERVED_DIR
+            / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+        )
+        pending.write_text(
+            json.dumps({"schema": 1, "entries": []}),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(manage_install, "WINDOWS", True),
+            patch.object(manage_install, "BASE", Path()),
+        ):
+            self.assertTrue(
+                manage_install._has_recoverable_windows_state(prefix)
+            )
+
+    def test_windows_install_enters_delivery_replay_before_conflict_check(self):
+        prefix = self.root / "win-delivery-main"
+        prefix.mkdir()
+        (prefix / manage_install.LOCK_NAME).write_bytes(b"")
+        (prefix / manage_install.PRESERVED_DIR).mkdir()
+        (
+            prefix
+            / manage_install.PRESERVED_DIR
+            / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+        ).write_text(
+            json.dumps({"schema": 1, "entries": []}),
+            encoding="utf-8",
+        )
+        replayed = io.StringIO()
+
+        def observe_replay(path):
+            self.assertEqual(path.resolve(), prefix.resolve())
+            replayed.write("replayed\n")
+
+        def stop_install(path):
+            self.assertEqual(path.resolve(), prefix.resolve())
+            raise manage_install.InstallError("expected install conflict")
+
+        with (
+            patch.object(manage_install, "WINDOWS", True),
+            patch.object(manage_install, "BASE", Path()),
+            patch.object(manage_install, "installation_lock", return_value=nullcontext()),
+            patch.object(manage_install, "_recover_unlink_preserved_notices"),
+            patch.object(
+                manage_install,
+                "_replay_conflict_deliveries",
+                side_effect=observe_replay,
+            ),
+            patch.object(
+                manage_install,
+                "check_install_target",
+                side_effect=AssertionError("early install preflight was reached"),
+            ),
+            patch.object(manage_install, "_cleanup_stale_staging", return_value=manage_install._StaleCleanupReport()),
+            patch.object(manage_install, "recover_change", return_value=None),
+            patch.object(manage_install, "_read_committed_marker", return_value=None),
+            patch.object(manage_install, "install", side_effect=stop_install),
+            patch.object(manage_install, "_cleanup_failed_windows_install"),
+            patch.object(sys, "argv", ["manage_install.py", "install", "--prefix", str(prefix)]),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(manage_install.main(), 1)
+        self.assertEqual(replayed.getvalue(), "replayed\n")
+
+    def test_conflict_delivery_reads_legacy_schema_and_preserves_unique_locator(self):
+        prefix = self.root / "legacy-conflict-delivery"
+        archived = (
+            prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'9' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        archived.parent.mkdir(parents=True)
+        archived.write_bytes(b"legacy delivery edit\n")
+        entry = {
+            "path": str(archived),
+            "relative": None,
+            "hash": manage_install.digest(archived.read_bytes()),
+        }
+        (prefix / manage_install.BASE / manage_install.PRESERVED_DIR).mkdir(
+            parents=True
+        )
+        manage_install._write_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+            [entry],
+            "冲突待提示记录",
+        )
+        loaded = manage_install._read_conflict_delivery_entries(
+            prefix,
+            manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+            "冲突待提示记录",
+        )
+        self.assertEqual(loaded[0]["transaction_id"], "legacy")
+        self.assertEqual(loaded[0]["role"], "unknown")
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        self.assertIn(str(archived), output.getvalue())
+        self.assertIn("冲突相关副本", output.getvalue())
 
     @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
     def test_unlink_preserved_notice_is_reprinted_and_guard_is_reaped(self):
@@ -3837,8 +4684,8 @@ def retire_with_note(prefix, pending, *args, **kwargs):
     (pending / note_name).write_text(note_text, encoding="utf-8")
     return orig_retire(prefix, pending, *args, **kwargs)
 
-def stop_after_preserve(prefix, source):
-    dest = orig_move(prefix, source)
+def stop_after_preserve(prefix, source, **kwargs):
+    dest = orig_move(prefix, source, **kwargs)
     os._exit(73)
 
 manage_install.retire_change = retire_with_note

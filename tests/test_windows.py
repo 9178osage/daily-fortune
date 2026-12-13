@@ -157,108 +157,150 @@ raise SystemExit(manage_install.main())
         self.manage("install")
         self.assertIn("同日诸元未变", self.run_launcher())
 
-    def test_update_recovers_after_process_termination(self):
-        live_interrupt_driver = """
+    def test_replace_failure_restores_only_the_displaced_windows_file(self):
+        for race in ("none", "new_target", "changed_backup"):
+            with self.subTest(race=race):
+                root = self.external_directory / race
+                root.mkdir()
+                source, target, backup = (root / name for name in ("staged", "live", "backup"))
+                source.write_bytes(b"candidate")
+                target.write_bytes(b"original")
+
+                def fail_between_renames(dst, src, saved, flags, *unused):
+                    self.assertEqual(flags, 0)
+                    os.rename(dst, saved)
+                    if race == "new_target":
+                        target.write_bytes(b"concurrent")
+                    if race == "changed_backup":
+                        backup.rename(root / "original")
+                        backup.write_bytes(b"unrelated")
+                    return 0
+
+                with (
+                    patch.object(manage_install.ctypes, "WinDLL") as dll,
+                    patch.object(manage_install.ctypes, "get_last_error", return_value=1177),
+                    self.assertRaises(OSError) as error,
+                ):
+                    dll.return_value.ReplaceFileW.side_effect = fail_between_renames
+                    manage_install.replace_file_with_backup(source, target, backup)
+                self.assertEqual(getattr(error.exception, "winerror"), 1177)
+                self.assertEqual(source.read_bytes(), b"candidate")
+                if race == "none":
+                    self.assertEqual(target.read_bytes(), b"original")
+                    self.assertFalse(backup.exists())
+                elif race == "new_target":
+                    self.assertEqual(target.read_bytes(), b"concurrent")
+                    self.assertEqual(backup.read_bytes(), b"original")
+                else:
+                    self.assertFalse(target.exists())
+                    self.assertEqual((root / "original").read_bytes(), b"original")
+                    self.assertEqual(backup.read_bytes(), b"unrelated")
+
+    def test_flat_cli_can_finish_importing_after_update(self):
+        self.manage("install", source_directory=self.previous_release())
+        self.env["COLUMNS"] = "76"
+        expected = self.run_launcher("--full", *PREVIEW_ARGS)
+        self.assertIn("今日寄语", expected)
+        # Stop the real 1.6.0 entry point between package imports. The updater
+        # runs synchronously in another process, so no timing guesses are needed.
+        driver = """
+import runpy
+import subprocess
+import sys
+
+update_script, entry = sys.argv[1:3]
+sys.argv = sys.argv[2:]
+
+class UpdateDuringImport:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "daily_fortune.draw_memory":
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", update_script],
+                stdout=subprocess.DEVNULL, check=True, timeout=60,
+            )
+            print("update completed during legacy import", file=sys.stderr)
+
+sys.meta_path.insert(0, UpdateDuringImport())
+runpy.run_path(entry, run_name="__main__")
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", driver, str(ROOT / "update.ps1"),
+             str(self.installation / "app/main.py"), "--full", *PREVIEW_ARGS],
+            cwd=self.external_directory,
+            env=dict(self.env, DAILY_FORTUNE_HOME=str(self.installation / "state")),
+            capture_output=True, encoding="utf-8", errors="replace", timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("update completed during legacy import", result.stderr)
+        self.assertEqual(result.stdout, expected)
+        self.assertIn(__version__, self.run_launcher("--version"))
+        self.assertIn("太卜寄语", self.run_launcher("--full", *PREVIEW_ARGS))
+        self.manage("uninstall")
+
+    def interrupt_update_at_replacement(self, slot):
+        driver = """
 import os
 import sys
 from pathlib import Path
-from scripts import manage_install
+from scripts import manage_install as m
 
-prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
-pending_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
-target_ops = int(sys.argv.pop(1))
-orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
-orig_replace_with_backup = manage_install.replace_file_with_backup
-in_live = False
-live_ops = 0
+prefix = m.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+stop = prefix / sys.argv.pop(1)
+pending = prefix / m.TRANSACTION
+recovering = pending.exists()
+required = [prefix / m.LAUNCHER, prefix / m.APP / "main.py", prefix / m.RECEIPT]
+legacy_module = prefix / m.APP / "daily_fortune/draw_memory.py"
+if legacy_module.exists():
+    required.append(legacy_module)
 
-def on_live_op():
-    global live_ops
-    live_ops += 1
-    if live_ops == target_ops:
-        os._exit(73)
+def watch(operation):
+    def checked(source, target, *args):
+        operation(source, target, *args)
+        for path in required:
+            if not path.is_file():
+                raise AssertionError(f"missing {path} after {source} -> {target}")
+        if recovering and Path(target) == pending:
+            raise AssertionError("started another update without hitting recovery checkpoint")
+        if Path(target) == stop and operation is replace_with_backup:
+            os._exit(73)
+    return checked
 
-def wrapped_rename(source, target):
-    global in_live
-    orig_rename(source, target)
-    if Path(target) == pending_dir:
-        in_live = True
-        return
-    if in_live:
-        on_live_op()
-
-def wrapped_replace(source, target):
-    orig_replace(source, target)
-    if in_live:
-        on_live_op()
-
-def wrapped_replace_with_backup(source, target, backup):
-    orig_replace_with_backup(source, target, backup)
-    if in_live:
-        on_live_op()
-
-manage_install.rename_exclusive = wrapped_rename
-manage_install.replace_file = wrapped_replace
-manage_install.replace_file_with_backup = wrapped_replace_with_backup
-raise SystemExit(manage_install.main())
+replace_with_backup = m.replace_file_with_backup
+m.replace_file_with_backup = watch(replace_with_backup)
+m.replace_file = watch(m.replace_file)
+m.rename_exclusive = watch(m.rename_exclusive)
+raise SystemExit(m.main())
 """
-        recovery_interrupt_driver = """
-import os
-import sys
-from scripts import manage_install
+        crashed = subprocess.run(
+            [sys.executable, "-B", "-c", driver, str(slot), "update", "--prefix", str(self.installation)],
+            cwd=ROOT, env=self.env, encoding="utf-8", errors="replace",
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+        self.assertTrue((self.installation / manage_install.TRANSACTION).is_dir())
+        self.assertIn(self.run_launcher("--version").strip(), ("今日运势 1.6.0", f"今日运势 {__version__}"))
+        self.assertIn("赛博黄历", self.run_launcher("--full", *PREVIEW_ARGS))
 
-orig_exec = manage_install._execute_recovery_ops
-orig_rename = manage_install.rename_exclusive
-in_recovery = False
-
-def wrapped_exec(ops, **kwargs):
-    global in_recovery
-    in_recovery = True
-    try:
-        return orig_exec(ops, **kwargs)
-    finally:
-        in_recovery = False
-
-def wrapped_rename(source, target):
-    orig_rename(source, target)
-    if in_recovery:
-        os._exit(73)
-
-manage_install._execute_recovery_ops = wrapped_exec
-manage_install.rename_exclusive = wrapped_rename
-raise SystemExit(manage_install.main())
-"""
+    def test_update_recovers_after_process_termination(self):
         source_directory = self.previous_release()
-        for op in (2, 5):
-            with self.subTest(op=op):
+        for slot in (manage_install.LAUNCHER, manage_install.RECEIPT):
+            with self.subTest(slot=slot):
                 self.manage("install", source_directory=source_directory)
                 self.run_launcher("--plain")
                 state = {path.name: path.read_bytes() for path in
                          (self.installation / "state").iterdir()}
 
-                crashed = subprocess.run(
-                    [sys.executable, "-B", "-c", live_interrupt_driver, str(op), "update", "--prefix", str(self.installation)],
-                    cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
-                    capture_output=True, timeout=30,
-                )
-                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
-                pending = self.installation / ".daily-fortune-transaction"
-                self.assertTrue((self.installation / "app/main.py").is_file())
-                self.assertTrue((self.installation / "bin/daily-fortune.cmd").is_file())
-                self.assertTrue((self.installation / "receipt.json").is_file())
-                self.assertIn("今日运势", self.run_launcher("--version"))
-                if op == 5:
-                    self.assertTrue((pending / "app/daily_fortune/__init__.py").is_file())
-                    recovery_crash = subprocess.run(
-                        [sys.executable, "-B", "-c", recovery_interrupt_driver, "update", "--prefix", str(self.installation)],
-                        cwd=ROOT, env=self.env, text=True, encoding="utf-8", errors="replace",
-                        capture_output=True, timeout=30,
+                self.interrupt_update_at_replacement(slot)
+                pending = self.installation / manage_install.TRANSACTION
+                if slot == manage_install.RECEIPT:
+                    legacy = Path("app/daily_fortune/__init__.py")
+                    self.assertEqual(
+                        (pending / legacy).read_bytes(),
+                        (self.installation / legacy).read_bytes(),
                     )
-                    self.assertEqual(recovery_crash.returncode, 73, recovery_crash.stdout + recovery_crash.stderr)
-                    self.assertTrue((self.installation / "app/main.py").is_file())
-                    self.assertTrue((self.installation / "bin/daily-fortune.cmd").is_file())
-                    self.assertTrue((self.installation / "receipt.json").is_file())
+                    self.interrupt_update_at_replacement(manage_install.APP / "main.py")
+                    self.interrupt_update_at_replacement(manage_install.LAUNCHER)
 
                 result = self.manage("update")
                 self.assertIn("已恢复上次未完成", result.stdout)
@@ -271,6 +313,48 @@ raise SystemExit(manage_install.main())
                 self.assertIn(__version__, self.run_launcher("--version"))
                 self.assertIn("同日诸元未变", self.run_launcher())
                 self.manage("uninstall")
+
+    def test_edited_dispatcher_can_run_restored_flat_release(self):
+        self.manage("install", source_directory=self.previous_release())
+        entry = self.installation / "app/main.py"
+        original = entry.read_bytes()
+        expected = self.run_launcher("--full", *PREVIEW_ARGS)
+        self.interrupt_update_at_replacement(manage_install.RECEIPT)
+        # A local edit keeps the new dispatcher in place when recovery
+        # restores the flat receipt and removes the versioned code.
+        edited = entry.read_bytes() + b"\n# local dispatcher comment\n"
+        entry.write_bytes(edited)
+        self.manage("update", expected_exit=1)
+        self.assertEqual(entry.read_bytes(), edited)
+        self.assertFalse((entry.parent / "releases").exists())
+        self.assertEqual(self.run_launcher("--version").strip(), "今日运势 1.6.0")
+        self.assertEqual(self.run_launcher("--full", *PREVIEW_ARGS), expected)
+        entry.write_bytes(original)
+        self.manage("uninstall")
+
+    def test_launcher_only_rewrite_survives_publication_and_rollback_crashes(self):
+        m = manage_install
+        self.env["PYTHON"] = sys.executable
+        self.manage("install")
+        launcher = self.installation / m.LAUNCHER
+        receipt = self.installation / m.RECEIPT
+        expected = launcher.read_bytes()
+        # Simulate a prior, valid managed launcher with unchanged release code.
+        previous = expected + b"rem previous managed launcher\r\n"
+        launcher.write_bytes(previous)
+        files = m.read_receipt(receipt)
+        files[m.LAUNCHER.as_posix()] = m.digest(previous)
+        receipt.write_bytes(m.receipt_bytes(files))
+
+        self.interrupt_update_at_replacement(m.LAUNCHER)
+        self.assertEqual(launcher.read_bytes(), expected)
+        self.interrupt_update_at_replacement(m.LAUNCHER)
+        self.assertEqual(launcher.read_bytes(), previous)
+        result = self.manage("update")
+        self.assertIn("已恢复上次未完成", result.stdout)
+        self.assertEqual(launcher.read_bytes(), expected)
+        self.assertFalse((self.installation / m.TRANSACTION).exists())
+        self.manage("uninstall")
 
     def test_uninstall_recovers_after_process_termination(self):
         self.manage("install")

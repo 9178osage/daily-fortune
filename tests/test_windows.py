@@ -157,6 +157,45 @@ raise SystemExit(manage_install.main())
         self.manage("install")
         self.assertIn("同日诸元未变", self.run_launcher())
 
+    def test_replace_failure_restores_only_the_displaced_windows_file(self):
+        for race in ("none", "new_target", "changed_backup"):
+            with self.subTest(race=race):
+                root = self.external_directory / race
+                root.mkdir()
+                source, target, backup = (root / name for name in ("staged", "live", "backup"))
+                source.write_bytes(b"candidate")
+                target.write_bytes(b"original")
+
+                def fail_between_renames(dst, src, saved, flags, *unused):
+                    self.assertEqual(flags, 0)
+                    os.rename(dst, saved)
+                    if race == "new_target":
+                        target.write_bytes(b"concurrent")
+                    if race == "changed_backup":
+                        backup.rename(root / "original")
+                        backup.write_bytes(b"unrelated")
+                    return 0
+
+                with (
+                    patch.object(manage_install.ctypes, "WinDLL") as dll,
+                    patch.object(manage_install.ctypes, "get_last_error", return_value=1177),
+                    self.assertRaises(OSError) as error,
+                ):
+                    dll.return_value.ReplaceFileW.side_effect = fail_between_renames
+                    manage_install.replace_file_with_backup(source, target, backup)
+                self.assertEqual(getattr(error.exception, "winerror"), 1177)
+                self.assertEqual(source.read_bytes(), b"candidate")
+                if race == "none":
+                    self.assertEqual(target.read_bytes(), b"original")
+                    self.assertFalse(backup.exists())
+                elif race == "new_target":
+                    self.assertEqual(target.read_bytes(), b"concurrent")
+                    self.assertEqual(backup.read_bytes(), b"original")
+                else:
+                    self.assertFalse(target.exists())
+                    self.assertEqual((root / "original").read_bytes(), b"original")
+                    self.assertEqual(backup.read_bytes(), b"unrelated")
+
     def test_flat_cli_can_finish_importing_after_update(self):
         self.manage("install", source_directory=self.previous_release())
         self.env["COLUMNS"] = "76"
@@ -274,6 +313,24 @@ raise SystemExit(m.main())
                 self.assertIn(__version__, self.run_launcher("--version"))
                 self.assertIn("同日诸元未变", self.run_launcher())
                 self.manage("uninstall")
+
+    def test_edited_dispatcher_can_run_restored_flat_release(self):
+        self.manage("install", source_directory=self.previous_release())
+        entry = self.installation / "app/main.py"
+        original = entry.read_bytes()
+        expected = self.run_launcher("--full", *PREVIEW_ARGS)
+        self.interrupt_update_at_replacement(manage_install.RECEIPT)
+        # A local edit keeps the new dispatcher in place when recovery
+        # restores the flat receipt and removes the versioned code.
+        edited = entry.read_bytes() + b"\n# local dispatcher comment\n"
+        entry.write_bytes(edited)
+        self.manage("update", expected_exit=1)
+        self.assertEqual(entry.read_bytes(), edited)
+        self.assertFalse((entry.parent / "releases").exists())
+        self.assertEqual(self.run_launcher("--version").strip(), "今日运势 1.6.0")
+        self.assertEqual(self.run_launcher("--full", *PREVIEW_ARGS), expected)
+        entry.write_bytes(original)
+        self.manage("uninstall")
 
     def test_launcher_only_rewrite_survives_publication_and_rollback_crashes(self):
         m = manage_install

@@ -1324,11 +1324,19 @@ def replace_file_with_backup(source, target, backup):
         str(dst_path),
         str(src_path),
         str(backup_path),
-        0x00000001,
+        0,
         None,
         None,
     ):
-        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
+        code = getattr(ctypes, "get_last_error")()
+        error = getattr(ctypes, "WinError")(code)
+        # ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 leaves the original under
+        # the backup name. Restore it even when this call is itself a rollback.
+        if code == 1177 and not exists(dst_path) and regular(backup_path):
+            if os.path.samestat(dst_info, backup_path.lstat()):
+                with suppress(FileExistsError):
+                    rename_exclusive(backup_path, dst_path)
+        raise error
 
 
 def rename_swap(source, target):

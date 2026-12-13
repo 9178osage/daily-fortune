@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from daily_fortune import __version__
+from scripts import manage_install
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIEW_ARGS = ("--date", "2026-11-08", "--plain")
@@ -542,3 +543,254 @@ raise SystemExit(manage_install.main())
             with self.assertRaises(OSError):
                 with _windows.virtual_terminal(Stream()):
                     pass
+
+    def test_conflict_delivery_replays_across_all_three_entrypoints(self):
+        retire_driver = """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[1])
+old_files = manage_install.read_receipt(prefix / manage_install.RECEIPT)
+launcher = prefix / manage_install.LAUNCHER
+original = launcher.read_bytes()
+new_files = dict(old_files)
+new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"rem new launcher\\r\\n")
+
+pending = prefix / manage_install.TRANSACTION
+internal = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+internal.parent.mkdir(parents=True)
+internal.write_bytes(original + b"rem archived edit\\r\\n")
+reference = (
+    prefix
+    / "bin"
+    / manage_install.BIN_PRESERVED_DIR
+    / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+    / manage_install.LAUNCHER.name
+)
+reference.parent.mkdir(parents=True)
+reference.write_bytes(original)
+(pending / manage_install.JOURNAL).write_bytes(
+    manage_install.json.dumps(
+        {"schema": 1, "old": old_files, "new": new_files, "backup_id": "c" * 32}
+    ).encode("utf-8")
+)
+launcher.write_bytes(original + b"rem live edit\\r\\n")
+
+orig_rename = manage_install.rename_exclusive
+
+def stop_after_retire_move(source, target):
+    orig_rename(source, target)
+    if Path(source) == pending:
+        os._exit(73)
+
+manage_install.rename_exclusive = stop_after_retire_move
+manage_install._raise_recovered_concurrent_abort(
+    prefix,
+    pending,
+    journal=manage_install._Journal(old_files=old_files, new_files=new_files, backup_id="c" * 32),
+    old_files=old_files,
+    new_files=new_files,
+    concurrent_modified={launcher},
+    external_preserved=(reference,),
+)
+"""
+        for action in ("install", "update", "uninstall"):
+            with self.subTest(action=action):
+                prefix = manage_install.prefix_path(self.external_directory / f"win-conflict-{action}")
+                self.manage("install", "-Prefix", prefix)
+                launcher = prefix / "bin/daily-fortune.cmd"
+                original = launcher.read_bytes()
+                live_edit = original + b"rem live edit\r\n"
+                archived_edit = original + b"rem archived edit\r\n"
+                reference = (
+                    prefix
+                    / "bin"
+                    / manage_install.BIN_PRESERVED_DIR
+                    / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+                    / manage_install.LAUNCHER.name
+                )
+                crashed = subprocess.run(
+                    [sys.executable, "-B", "-c", retire_driver, str(prefix)],
+                    cwd=ROOT,
+                    env=self.env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                (retained,) = (prefix / manage_install.BACKUPS).glob(
+                    f"{manage_install.PRESERVED_PREFIX}*"
+                )
+                expected_archived = retained / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+
+                result = self.manage(action, "-Prefix", prefix, expected_exit=1)
+                self.assertIn(f"本轮冲突的现行受管文件编辑位于：{launcher}", result.stderr)
+                self.assertIn(f"本轮冲突的归档编辑已保留至：{expected_archived}", result.stderr)
+                self.assertIn(
+                    f"本轮冲突对应的原始清单参考副本（未被修改）已保留至：{reference}",
+                    result.stderr,
+                )
+                self.assertNotIn("另一份编辑", result.stderr)
+                delivery_root = prefix / manage_install.PRESERVED_DIR
+                self.assertFalse(
+                    (delivery_root / manage_install.CONFLICT_DELIVERY_PENDING_RECORD).exists()
+                )
+                self.assertFalse(
+                    (delivery_root / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD).exists()
+                )
+                self.assertEqual(launcher.read_bytes(), live_edit)
+                self.assertEqual(expected_archived.read_bytes(), archived_edit)
+                self.assertEqual(reference.read_bytes(), original)
+
+        with self.subTest(case="corrupt pending conflict record and invalid role do not crash"):
+            corrupt_prefix = manage_install.prefix_path(self.external_directory / "win-conflict-corrupt")
+            self.manage("install", "-Prefix", corrupt_prefix)
+            delivery_root = corrupt_prefix / manage_install.PRESERVED_DIR
+            delivery_root.mkdir(exist_ok=True)
+            corrupt_record = delivery_root / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            corrupt_record.write_text("{", encoding="utf-8")
+            refused = self.manage("install", "-Prefix", corrupt_prefix, expected_exit=1)
+            self.assertIn("拒绝覆盖", refused.stderr)
+            self.assertEqual(corrupt_record.read_text(encoding="utf-8"), "{")
+
+            bad_roles: tuple[object, ...] = ([], {})
+            for bad_role in bad_roles:
+                corrupt_record.write_text(
+                    json.dumps(
+                        {
+                            "schema": 2,
+                            "entries": [
+                                {
+                                    "path": str(corrupt_prefix / "bin/daily-fortune.cmd"),
+                                    "relative": None,
+                                    "hash": "a" * 64,
+                                    "transaction_id": "d" * 32,
+                                    "retained_root": None,
+                                    "role": bad_role,
+                                    "slot": "bin/daily-fortune.cmd",
+                                    "original_hash": "b" * 64,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                for action in ("install", "update", "uninstall"):
+                    res = self.manage(action, "-Prefix", corrupt_prefix, expected_exit=1)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("TypeError", res.stderr)
+
+    def test_live_receipt_canonical_equivalence_and_legacy_archive_across_entrypoints(self):
+        m = manage_install
+        self.manage("install")
+        self.assertIn(__version__, self.run_launcher("--version"))
+        prefix = m.prefix_path(self.installation)
+        launcher = prefix / m.LAUNCHER
+        # Keep all three operations in the refusal path after replay.
+        edited = launcher.read_bytes() + b"rem independent edit\r\n"
+        launcher.write_bytes(edited)
+        receipt = prefix / m.RECEIPT
+        files = m.read_receipt(receipt)
+        canonical = m.receipt_bytes(files)
+        canonical_digest = m.digest(canonical)
+        compact = json.dumps(
+            {"schema": 1, "files": files},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        reordered = (
+            json.dumps(
+                {"files": dict(reversed(list(files.items()))), "schema": 1},
+                indent=4,
+                ensure_ascii=True,
+            )
+            .replace("\n", "\r\n")
+            .encode("utf-8")
+            + b"\r\n"
+        )
+        changed = json.dumps(
+            {"schema": 1, "files": {**files, m.LAUNCHER.as_posix(): "f" * 64}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        pending = prefix / m.PRESERVED_DIR / m.CONFLICT_DELIVERY_PENDING_RECORD
+        reported = prefix / m.PRESERVED_DIR / m.CONFLICT_DELIVERY_REPORTED_RECORD
+        actions = ("install", "update", "uninstall")
+
+        def stage(entry: dict[str, object]) -> None:
+            m._write_conflict_delivery_entries(
+                prefix,
+                m.CONFLICT_DELIVERY_PENDING_RECORD,
+                m.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [entry],
+                "冲突待提示记录",
+            )
+
+        def replay(action: str) -> str:
+            err = self.manage(action, expected_exit=1).stderr
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(launcher.read_bytes(), edited)
+            return err
+
+        receipt_cases = (
+            ("compact", compact, True),
+            ("reordered", reordered, True),
+            ("changed", changed, False),
+            ("truncated", compact[:-6], False),
+        )
+        for action in actions:
+            for variant, raw, valid in receipt_cases:
+                with self.subTest(case="live_receipt", action=action, variant=variant):
+                    stage(
+                        {
+                            "transaction_id": "e" * 32,
+                            "retained_root": None,
+                            "path": str(receipt),
+                            "relative": None,
+                            "hash": canonical_digest,
+                            "role": "current_reference",
+                            "slot": m.RECEIPT.as_posix(),
+                            "original_hash": canonical_digest,
+                        }
+                    )
+                    receipt.write_bytes(raw)
+                    result = replay(action)
+                    self.assertEqual(receipt.read_bytes(), raw)
+                    self.assertEqual(pending.exists(), not valid)
+                    if not valid:
+                        self.assertIn("内容较登记时已变化", result)
+                        self.assertNotIn("内容与原清单一致", result)
+                        receipt.write_bytes(canonical)
+                        result = replay(action)
+                    self.assertIn("内容与原清单一致", result)
+                    self.assertNotIn("内容较登记时已变化", result)
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(reported.exists())
+
+        relative = ".preserved-concurrent-edit/bin/daily-fortune.cmd"
+        candidate = prefix / m.BACKUPS / (m.PRESERVED_PREFIX + "1" * 32) / relative
+        candidate.parent.mkdir(parents=True)
+        stage(
+            {
+                "path": str(prefix / m.TRANSACTION / relative),
+                "relative": relative,
+                "hash": m.digest(b"current"),
+            }
+        )
+        for index, action in enumerate(actions):
+            with self.subTest(case="legacy_archive_mismatch", action=action):
+                payload = f"older copy {index}".encode("utf-8")
+                candidate.write_bytes(payload)
+                first = replay(action)
+                self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", first)
+                self.assertIn(str(candidate), first)
+                self.assertNotIn("本轮", first)
+                self.assertNotIn("内容较登记时已变化", first)
+                repeat = replay(actions[(index + 1) % 3])
+                self.assertNotIn(str(candidate), repeat)
+                self.assertNotIn("发现旧格式候选", repeat)
+                self.assertTrue(pending.exists())
+                self.assertEqual(candidate.read_bytes(), payload)

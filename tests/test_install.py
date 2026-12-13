@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -2120,7 +2120,9 @@ raise SystemExit(manage_install.main())
             )
 
         self.assertIn(str(historical), output.getvalue())
-        self.assertIn("视为用户已处理", output.getvalue())
+        self.assertIn("历史冲突归档已不在原位置，已记录该状态", output.getvalue())
+        self.assertNotIn("先前已提示", output.getvalue())
+        self.assertNotIn("视为用户已处理", output.getvalue())
         self.assertTrue(relocated.is_file())
         self.assertFalse(concurrent)
         self.assertEqual(
@@ -2464,6 +2466,1697 @@ raise SystemExit(manage_install.main())
             self.assertEqual(relocated.read_bytes(), b"windows current edit\n")
         finally:
             manage_install.BASE = old_base
+
+    def _retire_conflict_round(self, prefix, transaction_id, root_char, payload):
+        pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+        internal = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+        internal.parent.mkdir(parents=True)
+        internal.write_bytes(payload)
+        manage_install._stage_conflict_delivery(
+            prefix,
+            pending,
+            [internal],
+            transaction_id=transaction_id,
+        )
+        retained = (prefix / manage_install.BASE).parent / (
+            f"{manage_install.PRESERVED_PREFIX}{root_char * 32}"
+        )
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        # Retirement binds the destination before the rename can be interrupted.
+        manage_install._bind_conflict_delivery_destination(prefix, retained, transaction_id)
+        pending.rename(retained)
+        return retained / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+
+    def _replay_conflict_output(self, prefix):
+        output = io.StringIO()
+        with redirect_stderr(output):
+            manage_install._replay_conflict_deliveries(prefix)
+        return output.getvalue()
+
+    def test_conflict_delivery_binds_transaction_and_ignores_historical_same_hash_copies(self):
+        payload = b"same relative path and same digest\n"
+
+        def two_rounds(name):
+            prefix = self.root / name
+            first = self._retire_conflict_round(prefix, "a" * 32, "1", payload)
+            self.assertIn(str(first), self._replay_conflict_output(prefix))
+            record = (
+                prefix
+                / manage_install.BASE
+                / manage_install.PRESERVED_DIR
+                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            )
+            self.assertFalse(record.exists())
+            # Interrupted right after the second retirement rename; nothing replayed yet.
+            second = self._retire_conflict_round(prefix, "b" * 32, "2", payload)
+            self.assertTrue(record.is_file())
+            return prefix, first, second, record
+
+        with self.subTest(case="round two unchanged"):
+            prefix, first, second, record = two_rounds("bind-unchanged")
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn(str(second), rendered)
+            self.assertNotIn(str(first), rendered)
+            self.assertFalse(record.exists())
+
+        with self.subTest(case="round two edited after retirement"):
+            prefix, first, second, record = two_rounds("bind-modified")
+            second.write_bytes(b"edited after the retirement rename\n")
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn("内容较登记时已变化", rendered)
+            self.assertIn(str(second), rendered)
+            self.assertNotIn(str(first), rendered)
+            self.assertTrue(record.is_file())
+            self.assertEqual(first.read_bytes(), payload)
+            # The record is retried and keeps reporting the current round only.
+            again = self._replay_conflict_output(prefix)
+            self.assertIn(str(second), again)
+            self.assertNotIn(str(first), again)
+            self.assertTrue(record.is_file())
+
+        with self.subTest(case="round two removed"):
+            prefix, first, second, record = two_rounds("bind-missing")
+            shutil.rmtree(second.parents[2])
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn("未找到匹配副本", rendered)
+            self.assertNotIn(str(first), rendered)
+            self.assertTrue(record.is_file())
+
+        with self.subTest(case="legacy schema two matching copies stays unresolved"):
+            prefix = self.root / "bind-legacy"
+            (prefix / manage_install.BASE).mkdir(parents=True)
+            copies = []
+            for char in "12":
+                copy = (
+                    (prefix / manage_install.BASE).parent
+                    / f"{manage_install.PRESERVED_PREFIX}{char * 32}"
+                    / ".preserved-concurrent-edit"
+                    / manage_install.LAUNCHER
+                )
+                copy.parent.mkdir(parents=True)
+                copy.write_bytes(payload)
+                copies.append(copy)
+            manage_install._write_conflict_delivery_entries(
+                prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(
+                            prefix
+                            / manage_install.BASE
+                            / manage_install.TRANSACTION
+                            / ".preserved-concurrent-edit"
+                            / manage_install.LAUNCHER
+                        ),
+                        "relative": ".preserved-concurrent-edit/bin/今日运势",
+                        "hash": manage_install.digest(payload),
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            record = (
+                prefix
+                / manage_install.BASE
+                / manage_install.PRESERVED_DIR
+                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            )
+            self.assertEqual(json.loads(record.read_text(encoding="utf-8"))["schema"], 1)
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn("存在多个候选冲突归档", rendered)
+            for copy in copies:
+                self.assertIn(str(copy), rendered)
+            self.assertTrue(record.is_file())
+
+        for legacy_variant in ("current_edited", "current_file_missing"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(case="legacy_only_historical_matches", variant=legacy_variant, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"legacy-hist-{legacy_variant}-{action}"
+                    )
+                    self.install_previous_release()
+                    historical = (
+                        self.base.parent
+                        / f"{manage_install.PRESERVED_PREFIX}{'1' * 32}"
+                        / ".preserved-concurrent-edit"
+                        / "app/main.py"
+                    )
+                    historical.parent.mkdir(parents=True)
+                    historical.write_bytes(payload)
+                    current_dir = (
+                        self.base.parent
+                        / f"{manage_install.PRESERVED_PREFIX}{'2' * 32}"
+                        / ".preserved-concurrent-edit"
+                    )
+                    current_file = current_dir / "app/main.py"
+                    if legacy_variant == "current_edited":
+                        current_file.parent.mkdir(parents=True)
+                        current_file.write_bytes(b"edited current round archive\n")
+                    else:
+                        current_dir.mkdir(parents=True)
+                    manage_install._write_conflict_delivery_entries(
+                        self.prefix,
+                        manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                        manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                        [
+                            {
+                                "path": str(
+                                    self.base
+                                    / manage_install.TRANSACTION
+                                    / ".preserved-concurrent-edit"
+                                    / "app/main.py"
+                                ),
+                                "relative": ".preserved-concurrent-edit/app/main.py",
+                                "hash": manage_install.digest(payload),
+                            }
+                        ],
+                        "冲突待提示记录",
+                    )
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# keep install exit 1\n")
+                    res = self.manage(action, success=False)
+                    self.assertIn("存在多个候选冲突归档", res.stderr)
+                    self.assertIn(str(historical), res.stderr)
+                    self.assertIn(
+                        str(current_file if legacy_variant == "current_edited" else current_dir),
+                        res.stderr,
+                    )
+                    self.assertTrue(record.is_file())
+                    self.assertEqual(historical.read_bytes(), payload)
+
+        with self.subTest(case="legacy schema 1 ignores schema 2 marked historical root"):
+            prefix = self.root / "legacy-ignores-v2"
+            (prefix / manage_install.BASE).mkdir(parents=True)
+            v2_hist = self._retire_conflict_round(prefix, "e" * 32, "3", payload)
+            self._replay_conflict_output(prefix)
+            manage_install._write_conflict_delivery_entries(
+                prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(
+                            prefix
+                            / manage_install.BASE
+                            / manage_install.TRANSACTION
+                            / ".preserved-concurrent-edit"
+                            / manage_install.LAUNCHER
+                        ),
+                        "relative": ".preserved-concurrent-edit/bin/今日运势",
+                        "hash": manage_install.digest(payload),
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            record = (
+                prefix
+                / manage_install.BASE
+                / manage_install.PRESERVED_DIR
+                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            )
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn("未找到匹配副本", rendered)
+            self.assertNotIn(str(v2_hist), rendered)
+            self.assertTrue(record.is_file())
+
+        with self.subTest(case="legacy schema 1 single round reports unverified candidate without closing"):
+            prefix = self.root / "legacy-single"
+            (prefix / manage_install.BASE).mkdir(parents=True)
+            only = (
+                (prefix / manage_install.BASE).parent
+                / f"{manage_install.PRESERVED_PREFIX}{'4' * 32}"
+                / ".preserved-concurrent-edit"
+                / manage_install.LAUNCHER
+            )
+            only.parent.mkdir(parents=True)
+            only.write_bytes(payload)
+            manage_install._write_conflict_delivery_entries(
+                prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(
+                            prefix
+                            / manage_install.BASE
+                            / manage_install.TRANSACTION
+                            / ".preserved-concurrent-edit"
+                            / manage_install.LAUNCHER
+                        ),
+                        "relative": ".preserved-concurrent-edit/bin/今日运势",
+                        "hash": manage_install.digest(payload),
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            delivery_dir = prefix / manage_install.BASE / manage_install.PRESERVED_DIR
+            record = delivery_dir / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            reported_record = delivery_dir / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD
+            rendered = self._replay_conflict_output(prefix)
+            self.assertIn("找到内容相符的旧格式副本，无法确认所属轮次", rendered)
+            self.assertIn(str(only), rendered)
+            self.assertNotIn("本轮冲突的相关副本已保留至", rendered)
+            self.assertTrue(record.is_file())
+            self.assertTrue(reported_record.is_file())
+            second_rendered = self._replay_conflict_output(prefix)
+            self.assertNotIn(str(only), second_rendered)
+            self.assertTrue(record.is_file())
+            only.write_bytes(b"modified legacy single copy\n")
+            changed_rendered = self._replay_conflict_output(prefix)
+            self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", changed_rendered)
+            self.assertIn(str(only), changed_rendered)
+            self.assertNotIn("本轮", changed_rendered)
+            self.assertNotIn("内容较登记时已变化", changed_rendered)
+            self.assertNotIn("恢复目录附带文件", changed_rendered)
+            self.assertTrue(record.is_file())
+            changed_again = self._replay_conflict_output(prefix)
+            self.assertNotIn(str(only), changed_again)
+            self.assertTrue(record.is_file())
+            only.write_bytes(b"second modified legacy single copy\n")
+            changed_third = self._replay_conflict_output(prefix)
+            self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", changed_third)
+            self.assertIn(str(only), changed_third)
+            self.assertTrue(record.is_file())
+
+        for legacy_move in ("renamed_root", "moved_outside", "renamed_and_edited"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(case=f"legacy_{legacy_move}", action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"legacy-{legacy_move}-{action}"
+                    )
+                    self.install_previous_release()
+                    historical = (
+                        self.base.parent
+                        / f"{manage_install.PRESERVED_PREFIX}{'1' * 32}"
+                        / ".preserved-concurrent-edit"
+                        / "app/main.py"
+                    )
+                    historical.parent.mkdir(parents=True)
+                    historical.write_bytes(payload)
+                    current_root = (
+                        self.base.parent / f"{manage_install.PRESERVED_PREFIX}{'2' * 32}"
+                    )
+                    current_file = current_root / ".preserved-concurrent-edit/app/main.py"
+                    current_file.parent.mkdir(parents=True)
+                    current_file.write_bytes(payload)
+                    if legacy_move == "renamed_root":
+                        relocated = self.base.parent / "用户另存的归档"
+                    elif legacy_move == "moved_outside":
+                        relocated = self.root / f"outside-legacy-{action}"
+                    else:
+                        relocated = self.base.parent / "用户另存并编辑的归档"
+                    current_root.rename(relocated)
+                    moved_file = relocated / ".preserved-concurrent-edit/app/main.py"
+                    if legacy_move == "renamed_and_edited":
+                        moved_file.write_bytes(b"edited after user renamed folder\n")
+                    manage_install._write_conflict_delivery_entries(
+                        self.prefix,
+                        manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                        manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                        [
+                            {
+                                "path": str(
+                                    self.base
+                                    / manage_install.TRANSACTION
+                                    / ".preserved-concurrent-edit/app/main.py"
+                                ),
+                                "relative": ".preserved-concurrent-edit/app/main.py",
+                                "hash": manage_install.digest(payload),
+                            }
+                        ],
+                        "冲突待提示记录",
+                    )
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# keep exit 1\n")
+                    res = self.manage(action, success=False)
+                    self.assertIn("找到内容相符的旧格式副本，无法确认所属轮次", res.stderr)
+                    self.assertIn(str(historical), res.stderr)
+                    self.assertNotIn("本轮冲突的相关副本已保留至", res.stderr)
+                    self.assertTrue(record.is_file())
+                    self.assertEqual(historical.read_bytes(), payload)
+                    self.assertEqual(
+                        moved_file.read_bytes(),
+                        b"edited after user renamed folder\n"
+                        if legacy_move == "renamed_and_edited"
+                        else payload,
+                    )
+                    res_again = self.manage(action, success=False)
+                    self.assertNotIn(str(historical), res_again.stderr)
+                    self.assertTrue(record.is_file())
+
+        historical_payload = b"different historical round content\n"
+        for first_action in ("install", "update", "uninstall"):
+            with self.subTest(case="legacy_old_changed", first_action=first_action):
+                self.prefix = manage_install.prefix_path(
+                    self.root / f"legacy-old-changed-{first_action}"
+                )
+                self.install_previous_release()
+                historical = (
+                    self.base.parent
+                    / f"{manage_install.PRESERVED_PREFIX}{'1' * 32}"
+                    / ".preserved-concurrent-edit"
+                    / "app/main.py"
+                )
+                historical.parent.mkdir(parents=True)
+                historical.write_bytes(historical_payload)
+                current_root = (
+                    self.base.parent / f"{manage_install.PRESERVED_PREFIX}{'2' * 32}"
+                )
+                current_file = current_root / ".preserved-concurrent-edit/app/main.py"
+                current_file.parent.mkdir(parents=True)
+                current_file.write_bytes(payload)
+                relocated = self.base.parent / "用户另存的归档"
+                current_root.rename(relocated)
+                moved_file = relocated / ".preserved-concurrent-edit/app/main.py"
+                manage_install._write_conflict_delivery_entries(
+                    self.prefix,
+                    manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                    manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                    [
+                        {
+                            "path": str(
+                                self.base
+                                / manage_install.TRANSACTION
+                                / ".preserved-concurrent-edit/app/main.py"
+                            ),
+                            "relative": ".preserved-concurrent-edit/app/main.py",
+                            "hash": manage_install.digest(payload),
+                        }
+                    ],
+                    "冲突待提示记录",
+                )
+                record = (
+                    self.base
+                    / manage_install.PRESERVED_DIR
+                    / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                )
+                reported_record = (
+                    self.base
+                    / manage_install.PRESERVED_DIR
+                    / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD
+                )
+                self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# keep exit 1\n")
+                retry_order = [
+                    first_action,
+                    *(act for act in ("install", "update", "uninstall") if act != first_action),
+                ]
+                first_res = self.manage(retry_order[0], success=False)
+                self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", first_res.stderr)
+                self.assertIn(str(historical), first_res.stderr)
+                self.assertNotIn("本轮", first_res.stderr)
+                self.assertNotIn("内容较登记时已变化", first_res.stderr)
+                self.assertNotIn("恢复目录附带文件", first_res.stderr)
+                self.assertTrue(record.is_file())
+                self.assertTrue(reported_record.is_file())
+                reported_data = manage_install.read_json(reported_record, "冲突已提示记录")
+                self.assertEqual(
+                    reported_data["entries"][0]["hash"],
+                    manage_install.digest(historical_payload),
+                )
+                self.assertEqual(historical.read_bytes(), historical_payload)
+                self.assertEqual(moved_file.read_bytes(), payload)
+
+                for repeat_action in retry_order[1:]:
+                    repeat_res = self.manage(repeat_action, success=False)
+                    self.assertNotIn(str(historical), repeat_res.stderr)
+                    self.assertNotIn("发现旧格式候选", repeat_res.stderr)
+                    self.assertTrue(record.is_file())
+                    self.assertEqual(historical.read_bytes(), historical_payload)
+                    self.assertEqual(moved_file.read_bytes(), payload)
+
+                updated_historical = b"historical edited again\n"
+                historical.write_bytes(updated_historical)
+                changed_again = self.manage(first_action, success=False)
+                self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", changed_again.stderr)
+                self.assertIn(str(historical), changed_again.stderr)
+                self.assertNotIn("本轮", changed_again.stderr)
+                self.assertTrue(record.is_file())
+
+        for mode in ("edited", "unchanged", "removed"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(case="reoccupied_bound_root", mode=mode, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"reoccupied-{mode}-{action}"
+                    )
+                    self.install_previous_release()
+                    bound_file = self._retire_conflict_round(self.prefix, "f" * 32, "5", payload)
+                    bound_root = bound_file.parents[2]
+                    relocated_root = bound_root.with_name(
+                        f"{manage_install.PRESERVED_PREFIX}{'6' * 32}"
+                    )
+                    bound_root.rename(relocated_root)
+                    moved_file = relocated_root / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+                    # Occupy the originally bound directory name with an unmarked historical dir.
+                    unmarked = bound_root / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+                    unmarked.parent.mkdir(parents=True)
+                    unmarked.write_bytes(payload)
+                    if mode == "edited":
+                        moved_file.write_bytes(b"edited in relocated schema-2 root\n")
+                    elif mode == "removed":
+                        shutil.rmtree(relocated_root)
+
+                    self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# keep install exit 1\n")
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    res = self.manage(action, success=False)
+                    if mode == "edited":
+                        self.assertNotIn(str(unmarked), res.stderr)
+                        self.assertIn("内容较登记时已变化", res.stderr)
+                        self.assertIn(str(moved_file), res.stderr)
+                        self.assertTrue(record.is_file())
+                    elif mode == "unchanged":
+                        self.assertNotIn(str(unmarked), res.stderr)
+                        self.assertIn(str(moved_file), res.stderr)
+                        self.assertFalse(record.exists())
+                    else:
+                        self.assertIn("未找到匹配副本", res.stderr)
+                        self.assertNotIn("已保留至", res.stderr)
+                        self.assertNotIn("相关副本", res.stderr)
+                        self.assertTrue(record.is_file())
+
+    def test_conflict_delivery_single_read_prevents_role_hash_mismatch(self):
+        for timing in ("before_stage_read", "after_stage_read"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(late_fd_timing=timing, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"single-read-{timing}-{action}"
+                    )
+                    self.install_previous_release()
+                    old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+                    live_main = self.base / "app/main.py"
+                    original_main = live_main.read_bytes()
+                    new_files = dict(old_files)
+                    new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"new launcher\n")
+
+                    pending = self.base / manage_install.TRANSACTION
+                    archived_main = pending / ".preserved-concurrent-edit/app/main.py"
+                    archived_main.parent.mkdir(parents=True)
+                    archived_main.write_bytes(original_main)
+                    self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# live launcher edit\n")
+                    journal = manage_install._Journal(
+                        old_files=old_files,
+                        new_files=new_files,
+                        backup_id="1" * 32,
+                    )
+                    held_fd = os.open(archived_main, os.O_RDWR)
+                    appended = original_main + b"\n# late open-fd append\n"
+                    real_stage = manage_install._stage_conflict_delivery
+
+                    def stage_with_race(
+                        p_prefix,
+                        p_pending,
+                        paths,
+                        *,
+                        transaction_id=None,
+                        metadata=None,
+                        old_files=None,
+                        live_paths=None,
+                    ):
+                        if timing == "before_stage_read":
+                            os.lseek(held_fd, 0, os.SEEK_SET)
+                            os.write(held_fd, appended)
+                            os.fsync(held_fd)
+                        entries = real_stage(
+                            p_prefix,
+                            p_pending,
+                            paths,
+                            transaction_id=transaction_id,
+                            metadata=metadata,
+                            old_files=old_files,
+                            live_paths=live_paths,
+                        )
+                        if timing == "after_stage_read":
+                            os.lseek(held_fd, 0, os.SEEK_SET)
+                            os.write(held_fd, appended)
+                            os.fsync(held_fd)
+                        return entries
+
+                    def stop_after_retire(*args, **kwargs):
+                        manage_install.retire_change.__wrapped__(*args, **kwargs) if hasattr(
+                            manage_install.retire_change, "__wrapped__"
+                        ) else None
+
+                    real_retire = manage_install.retire_change
+
+                    def retire_and_crash(*args, **kwargs):
+                        real_retire(*args, **kwargs)
+                        raise KeyboardInterrupt
+
+                    try:
+                        with (
+                            patch.object(manage_install, "_stage_conflict_delivery", side_effect=stage_with_race),
+                            patch.object(manage_install, "retire_change", side_effect=retire_and_crash),
+                            redirect_stderr(io.StringIO()),
+                            self.assertRaises(KeyboardInterrupt),
+                        ):
+                            manage_install._raise_recovered_concurrent_abort(
+                                self.prefix,
+                                pending,
+                                journal=journal,
+                                old_files=old_files,
+                                new_files=new_files,
+                                concurrent_modified={self.launcher, live_main},
+                            )
+                    finally:
+                        os.close(held_fd)
+
+                    entries = manage_install._read_conflict_delivery_entries(
+                        self.prefix,
+                        manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                        "冲突待提示记录",
+                    )
+                    main_entries = [
+                        item for item in entries if item.get("relative") == ".preserved-concurrent-edit/app/main.py"
+                    ]
+                    self.assertEqual(len(main_entries), 1)
+                    if timing == "before_stage_read":
+                        self.assertEqual(main_entries[0]["role"], "preserved_edit")
+                        self.assertEqual(main_entries[0]["hash"], manage_install.digest(appended))
+                    else:
+                        self.assertEqual(main_entries[0]["role"], "original_reference")
+                        self.assertEqual(main_entries[0]["hash"], manage_install.digest(original_main))
+
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    res = self.manage(action, success=False)
+                    self.assertNotIn("未被修改", res.stderr)
+                    if timing == "before_stage_read":
+                        self.assertIn("本轮冲突的归档编辑已保留至：", res.stderr)
+                        self.assertFalse(record.exists())
+                    else:
+                        self.assertIn("内容较登记时已变化", res.stderr)
+                        self.assertTrue(record.is_file())
+
+        with self.subTest(case="live launcher race and inconsistent record guard"):
+            self.prefix = manage_install.prefix_path(self.root / "single-read-live-and-guard")
+            self.install_previous_release()
+            old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+            live_original = self.launcher.read_bytes()
+            live_appended = live_original + b"\n# live fd race\n"
+            new_files = dict(old_files)
+            new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"new launcher\n")
+            pending = self.base / manage_install.TRANSACTION
+            archived = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+            archived.parent.mkdir(parents=True)
+            archived.write_bytes(live_original + b"\n# archived\n")
+            fd = os.open(self.launcher, os.O_RDWR)
+            real_stage = manage_install._stage_conflict_delivery
+
+            def race_live(*args, **kwargs):
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, live_appended)
+                os.fsync(fd)
+                return real_stage(*args, **kwargs)
+
+            real_retire = manage_install.retire_change
+
+            def stop_retire(*args, **kwargs):
+                real_retire(*args, **kwargs)
+                raise KeyboardInterrupt
+
+            try:
+                with (
+                    patch.object(manage_install, "_stage_conflict_delivery", side_effect=race_live),
+                    patch.object(manage_install, "retire_change", side_effect=stop_retire),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    manage_install._raise_recovered_concurrent_abort(
+                        self.prefix,
+                        pending,
+                        journal=manage_install._Journal(old_files=old_files, new_files=new_files, backup_id="2" * 32),
+                        old_files=old_files,
+                        new_files=new_files,
+                        concurrent_modified={self.launcher},
+                    )
+            finally:
+                os.close(fd)
+            entries = manage_install._read_conflict_delivery_entries(
+                self.prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                "冲突待提示记录",
+            )
+            live_entries = [e for e in entries if e.get("path") == str(self.launcher)]
+            self.assertEqual(live_entries[0]["role"], "current_edit")
+            res = self.manage("update", success=False)
+            self.assertIn("本轮冲突的现行受管文件编辑位于：", res.stderr)
+            self.assertNotIn("内容与原清单一致", res.stderr)
+
+            # Inconsistent pre-existing record on disk cannot falsely claim unchanged reference.
+            forging_root = (
+                self.base.parent / f"{manage_install.PRESERVED_PREFIX}{'7' * 32}"
+            )
+            forged_file = forging_root / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+            forged_file.parent.mkdir(parents=True)
+            forged_file.write_bytes(b"edited content\n")
+            manage_install._ensure_conflict_transaction_id(
+                forging_root, write_marker=True, preferred="8" * 32
+            )
+            manage_install._write_conflict_delivery_entries(
+                self.prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(self.base / manage_install.TRANSACTION / ".preserved-concurrent-edit" / manage_install.LAUNCHER),
+                        "relative": ".preserved-concurrent-edit/bin/今日运势",
+                        "hash": manage_install.digest(b"edited content\n"),
+                        "transaction_id": "8" * 32,
+                        "retained_root": str(forging_root),
+                        "role": "original_reference",
+                        "slot": manage_install.LAUNCHER.as_posix(),
+                        "original_hash": old_files[manage_install.LAUNCHER.as_posix()],
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            replay_guard = self._replay_conflict_output(self.prefix)
+            self.assertIn("内容较登记时已变化", replay_guard)
+            self.assertNotIn("未被修改", replay_guard)
+            self.assertTrue(
+                (self.base / manage_install.PRESERVED_DIR / manage_install.CONFLICT_DELIVERY_PENDING_RECORD).is_file()
+            )
+
+        with self.subTest(case="receipt semantic equality from single read"):
+            self.prefix = manage_install.prefix_path(self.root / "single-read-receipt")
+            self.install_previous_release()
+            old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+            pending = self.base / manage_install.TRANSACTION
+            eq_receipt = pending / ".preserved-concurrent-edit/receipt.json"
+            eq_receipt.parent.mkdir(parents=True)
+            eq_receipt.write_text(json.dumps({"schema": 1, "files": old_files}, indent=2), encoding="utf-8")
+            mod_receipt = pending / f".preserved-concurrent-edit/receipt.json-{'a' * 32}"
+            altered = dict(old_files)
+            altered[manage_install.LAUNCHER.as_posix()] = "0" * 64
+            mod_receipt.write_text(json.dumps({"schema": 1, "files": altered}), encoding="utf-8")
+            staged = manage_install._stage_conflict_delivery(
+                self.prefix,
+                pending,
+                [eq_receipt, mod_receipt],
+                transaction_id="9" * 32,
+                old_files=old_files,
+            )
+            roles = {Path(str(e["path"])).name: e["role"] for e in staged}
+            self.assertEqual(roles["receipt.json"], "original_reference")
+            self.assertEqual(roles[mod_receipt.name], "preserved_edit")
+
+    def test_collision_suffixed_archive_does_not_report_phantom_live_target(self):
+        with self.subTest(case="direct collection maps only real managed targets"):
+            self.prefix = manage_install.prefix_path(self.root / "collision-direct")
+            self.install_previous_release()
+            old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+            pending = self.base / manage_install.TRANSACTION
+            pending.mkdir(parents=True)
+            src_a = pending / "src-a"
+            src_b = pending / "src-b"
+            src_c = pending / "src-c"
+            src_d = pending / "src-d"
+            for p, content in (
+                (src_a, self.launcher.read_bytes() + b"\n# edit 1\n"),
+                (src_b, self.launcher.read_bytes()),
+                (src_c, b"print('main-1')\n"),
+                (src_d, b"print('main-2')\n"),
+            ):
+                p.write_bytes(content)
+            arch_l1 = manage_install._archive_concurrent_capture(pending, src_a, manage_install.LAUNCHER, prefix=self.prefix)
+            arch_l2 = manage_install._archive_concurrent_capture(pending, src_b, manage_install.LAUNCHER, prefix=self.prefix)
+            arch_m1 = manage_install._archive_concurrent_capture(pending, src_c, Path("app/main.py"), prefix=self.prefix)
+            arch_m2 = manage_install._archive_concurrent_capture(pending, src_d, Path("app/main.py"), prefix=self.prefix)
+            stray = pending / f".preserved-concurrent-edit/notes/custom-{'f' * 32}"
+            stray.parent.mkdir(parents=True)
+            stray.write_bytes(b"user note\n")
+            self.assertIsNotNone(manage_install._ARCHIVE_COLLISION_SUFFIX.search(arch_l2.name))
+            self.assertIsNotNone(manage_install._ARCHIVE_COLLISION_SUFFIX.search(arch_m2.name))
+
+            concurrent: set[Path] = set()
+            manage_install._collect_preserved_concurrent_targets(
+                self.prefix, pending, concurrent, [], old_files=old_files
+            )
+            self.assertEqual(
+                concurrent,
+                {self.launcher, self.base / "app/main.py"},
+            )
+            self.assertNotIn(self.prefix / "bin" / arch_l2.name, concurrent)
+            self.assertNotIn(self.base / "app" / arch_m2.name, concurrent)
+            self.assertEqual(arch_l1.parent, arch_l2.parent)
+            self.assertEqual(arch_m1.parent, arch_m2.parent)
+
+        for live_edited in (False, True):
+            for action in ("install", "update"):
+                with self.subTest(live_edited=live_edited, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"collision-e2e-{live_edited}-{action}"
+                    )
+                    self.install_previous_release()
+                    old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+                    orig_launcher = self.launcher.read_bytes()
+                    new_files = dict(old_files)
+                    new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"new launcher\n")
+                    pending = self.base / manage_install.TRANSACTION
+                    pending.mkdir(parents=True)
+                    (pending / manage_install.JOURNAL).write_text(
+                        json.dumps({"schema": 1, "old": old_files, "new": new_files, "backup_id": "a" * 32}),
+                        encoding="utf-8",
+                    )
+                    (pending / "new/app").mkdir(parents=True)
+                    cap_1 = pending / "cap-1"
+                    cap_2 = pending / "cap-2"
+                    cap_1.write_bytes(orig_launcher + b"\n# archived collision edit\n")
+                    cap_2.write_bytes(orig_launcher)
+                    first_arch = manage_install._archive_concurrent_capture(pending, cap_1, manage_install.LAUNCHER, prefix=self.prefix)
+                    second_arch = manage_install._archive_concurrent_capture(pending, cap_2, manage_install.LAUNCHER, prefix=self.prefix)
+                    self.assertNotEqual(first_arch.name, second_arch.name)
+                    if live_edited:
+                        self.launcher.write_bytes(orig_launcher + b"\n# edited live\n")
+
+                    with redirect_stderr(io.StringIO()), self.assertRaises(
+                        manage_install._ConcurrentModificationError
+                    ) as caught:
+                        manage_install._raise_recovered_concurrent_abort(
+                            self.prefix,
+                            pending,
+                            journal=manage_install._Journal(old_files=old_files, new_files=new_files, backup_id="a" * 32),
+                            old_files=old_files,
+                            new_files=new_files,
+                            concurrent_modified={self.launcher, self.prefix / "bin" / second_arch.name},
+                        )
+                    message = str(caught.exception)
+                    if live_edited:
+                        live_part = message.split("现行受管文件编辑：", 1)[1].split("；", 1)[0]
+                    else:
+                        self.assertIn("涉及受管文件（现行内容与原清单一致）：", message)
+                        self.assertNotIn("现行受管文件编辑：", message)
+                        self.assertNotIn("保留修改", message)
+                        live_part = message.split(
+                            "涉及受管文件（现行内容与原清单一致）：", 1
+                        )[1].split("；", 1)[0]
+                    for live_target in live_part.split("、"):
+                        self.assertIn(
+                            Path(live_target).relative_to(self.prefix).as_posix(),
+                            set(old_files) | {manage_install.RECEIPT.as_posix()},
+                        )
+                    self.assertNotIn(str(self.prefix / "bin" / second_arch.name), message)
+                    self.assertIn(second_arch.name, message)
+
+    def test_unknown_and_special_suffix_archive_names_do_not_crash_or_label_as_edits(self):
+        special_names = (
+            "-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ".-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "..-cccccccccccccccccccccccccccccccc",
+            ".DS_Store",
+            "custom-dddddddddddddddddddddddddddddddd",
+        )
+        for idx, extra_name in enumerate(special_names):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(extra_name=extra_name, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"unknown-special-{idx}-{action}"
+                    )
+                    self.install_previous_release()
+                    orig_launcher = self.launcher.read_bytes()
+                    crashed = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-c",
+                            """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+orig_rename = manage_install.rename_exclusive
+
+def stop_on_pending(source, target):
+    orig_rename(source, target)
+    if Path(target) == pending:
+        os._exit(73)
+
+manage_install.rename_exclusive = stop_on_pending
+raise SystemExit(manage_install.main())
+""",
+                            "update",
+                            "--prefix",
+                            str(self.prefix),
+                        ],
+                        cwd=ROOT,
+                        env=self.env,
+                        text=True,
+                        capture_output=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                    pending = self.base / manage_install.TRANSACTION
+                    conflict_root = pending / ".preserved-concurrent-edit"
+                    real_edit = conflict_root / manage_install.LAUNCHER
+                    real_edit.parent.mkdir(parents=True, exist_ok=True)
+                    real_edit_bytes = orig_launcher + b"\n# genuine archived launcher edit\n"
+                    real_edit.write_bytes(real_edit_bytes)
+                    extra_rel = (
+                        Path(extra_name)
+                        if extra_name == ".DS_Store"
+                        else Path("notes") / extra_name
+                    )
+                    extra_file = conflict_root / extra_rel
+                    extra_file.parent.mkdir(parents=True, exist_ok=True)
+                    extra_bytes = f"unrelated-{extra_name}\n".encode("utf-8")
+                    extra_file.write_bytes(extra_bytes)
+
+                    res = self.manage(action, success=False)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("ValueError", res.stderr)
+                    self.assertFalse(pending.exists())
+                    (retained,) = list(
+                        self.base.parent.glob(f"{manage_install.PRESERVED_PREFIX}*")
+                    )
+                    preserved_edit = retained / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+                    preserved_extra = retained / ".preserved-concurrent-edit" / extra_rel
+                    self.assertEqual(preserved_edit.read_bytes(), real_edit_bytes)
+                    self.assertEqual(preserved_extra.read_bytes(), extra_bytes)
+                    self.assertIn(f"本轮冲突的归档编辑已保留至：{preserved_edit}", res.stderr)
+                    self.assertIn(
+                        f"恢复目录中的附带未知文件（与受管清单无关）已原样保留至：{preserved_extra}",
+                        res.stderr,
+                    )
+                    self.assertIn(
+                        f"附带未知文件（与受管清单无关，已原样保留）：{preserved_extra}",
+                        res.stderr,
+                    )
+                    edit_replay_lines = [
+                        line
+                        for line in res.stderr.splitlines()
+                        if line.startswith("本轮冲突的归档编辑已保留至：")
+                    ]
+                    for line in edit_replay_lines:
+                        self.assertNotIn(str(preserved_extra), line)
+                    archived_summary_start = res.stderr.find("；归档编辑已保留至：")
+                    self.assertNotEqual(archived_summary_start, -1, res.stderr)
+                    archived_summary_part = res.stderr[archived_summary_start + 1 :].split("；", 1)[0]
+                    self.assertIn(str(preserved_edit), archived_summary_part)
+                    self.assertNotIn(str(preserved_extra), archived_summary_part)
+                    self.assertNotIn("保留修改", res.stderr)
+
+        with self.subTest(case="late_live wording clarifies time of registration"):
+            self.prefix = manage_install.prefix_path(self.root / "late-live-wording")
+            self.install_previous_release()
+            old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+            live_hash = manage_install.digest(self.launcher.read_bytes())
+            pending = self.base / manage_install.TRANSACTION
+            (pending / manage_install.BASE).mkdir(parents=True, exist_ok=True)
+            manage_install._write_conflict_delivery_entries(
+                self.prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(self.launcher),
+                        "relative": None,
+                        "hash": live_hash,
+                        "transaction_id": "e" * 32,
+                        "retained_root": None,
+                        "role": "current_reference",
+                        "slot": manage_install.LAUNCHER.as_posix(),
+                        "original_hash": old_files[manage_install.LAUNCHER.as_posix()],
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            shutil.rmtree(pending)
+            self.launcher.write_bytes(self.launcher.read_bytes() + b"\n# modified after stage\n")
+            rendered = self._replay_conflict_output(self.prefix)
+            self.assertIn(
+                f"本轮现行受管文件（登记时与原清单一致）内容较登记时已变化，已保留索引待人工核对：{self.launcher}",
+                rendered,
+            )
+
+    def test_restored_compact_and_indented_receipt_clears_pending_while_modified_stays(self):
+        for receipt_variant in ("compact_json", "indented_json", "modified_field"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(receipt_variant=receipt_variant, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"receipt-restore-{receipt_variant}-{action}"
+                    )
+                    self.install_previous_release()
+                    live_receipt = self.prefix / manage_install.RECEIPT
+                    old_files = manage_install.read_receipt(live_receipt)
+                    compact_bytes = json.dumps(
+                        {"schema": 1, "files": old_files},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    edited_files = dict(old_files)
+                    edited_files[manage_install.LAUNCHER.as_posix()] = "0" * 64
+                    edited_bytes = json.dumps(
+                        {"schema": 1, "files": edited_files},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    canonical_hash = manage_install.digest(
+                        manage_install.receipt_bytes(old_files)
+                    )
+                    manage_install._write_conflict_delivery_entries(
+                        self.prefix,
+                        manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                        manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                        [
+                            {
+                                "path": str(live_receipt),
+                                "relative": None,
+                                "hash": manage_install.digest(edited_bytes),
+                                "transaction_id": "f" * 32,
+                                "retained_root": None,
+                                "role": "current_edit",
+                                "slot": manage_install.RECEIPT.as_posix(),
+                                "original_hash": canonical_hash,
+                            }
+                        ],
+                        "冲突待提示记录",
+                    )
+                    if receipt_variant == "compact_json":
+                        live_receipt.write_bytes(compact_bytes)
+                    elif receipt_variant == "indented_json":
+                        live_receipt.write_bytes(manage_install.receipt_bytes(old_files))
+                    else:
+                        live_receipt.write_bytes(
+                            json.dumps(
+                                {
+                                    "schema": 1,
+                                    "files": {**old_files, manage_install.LAUNCHER.as_posix(): "f" * 64},
+                                }
+                            ).encode("utf-8")
+                        )
+
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    expect_success = receipt_variant != "modified_field" and action != "install"
+                    res = self.manage(action, success=expect_success)
+                    if receipt_variant == "modified_field":
+                        self.assertIn("内容较登记时已变化", res.stderr)
+                        self.assertNotIn("已恢复为原清单内容", res.stderr)
+                        self.assertTrue(record.is_file())
+                    else:
+                        self.assertIn(
+                            f"本轮冲突涉及的现行受管文件已恢复为原清单内容：{live_receipt}",
+                            res.stderr,
+                        )
+                        self.assertNotIn("内容较登记时已变化", res.stderr)
+                        self.assertFalse(record.exists())
+                        followup = self.manage(
+                            "install" if action == "uninstall" else "update",
+                            success=True,
+                        )
+                        self.assertNotIn("内容较登记时已变化", followup.stderr)
+                        self.assertNotIn(str(live_receipt), followup.stderr)
+
+    def test_current_reference_receipt_canonical_equivalence_across_entrypoints(self):
+        variants = (
+            "original_compact_bytes",
+            "reformatted_json",
+            "unchanged_bytes",
+            "true_change",
+            "truncated_json",
+        )
+        for variant in variants:
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(variant=variant, action=action):
+                    self.prefix = manage_install.prefix_path(
+                        self.root / f"ref-receipt-{variant}-{action}"
+                    )
+                    self.install_previous_release()
+                    live_receipt = self.prefix / manage_install.RECEIPT
+                    old_files = manage_install.read_receipt(live_receipt)
+                    canonical_bytes = manage_install.receipt_bytes(old_files)
+                    canonical_hash = manage_install.digest(canonical_bytes)
+                    compact_bytes = json.dumps(
+                        {"schema": 1, "files": old_files},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    compact_hash = manage_install.digest(compact_bytes)
+                    reformatted_bytes = (
+                        json.dumps(
+                            {"files": dict(reversed(list(old_files.items()))), "schema": 1},
+                            indent=4,
+                            ensure_ascii=True,
+                        )
+                        .replace("\n", "\r\n")
+                        .encode("utf-8")
+                        + b"\r\n"
+                    )
+                    staged_hash = (
+                        canonical_hash if variant == "original_compact_bytes" else compact_hash
+                    )
+                    manage_install._write_conflict_delivery_entries(
+                        self.prefix,
+                        manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                        manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                        [
+                            {
+                                "path": str(live_receipt),
+                                "relative": None,
+                                "hash": staged_hash,
+                                "transaction_id": "e" * 32,
+                                "retained_root": None,
+                                "role": "current_reference",
+                                "slot": manage_install.RECEIPT.as_posix(),
+                                "original_hash": canonical_hash,
+                            }
+                        ],
+                        "冲突待提示记录",
+                    )
+                    if variant in {"original_compact_bytes", "unchanged_bytes"}:
+                        live_receipt.write_bytes(compact_bytes)
+                    elif variant == "reformatted_json":
+                        live_receipt.write_bytes(reformatted_bytes)
+                    elif variant == "true_change":
+                        live_receipt.write_bytes(
+                            json.dumps(
+                                {
+                                    "schema": 1,
+                                    "files": {
+                                        **old_files,
+                                        manage_install.LAUNCHER.as_posix(): "f" * 64,
+                                    },
+                                }
+                            ).encode("utf-8")
+                        )
+                    else:
+                        live_receipt.write_bytes(compact_bytes[:-10])
+
+                    delivery_dir = self.base / manage_install.PRESERVED_DIR
+                    record = delivery_dir / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    reported_record = delivery_dir / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD
+                    expect_success = (
+                        variant in {"original_compact_bytes", "reformatted_json", "unchanged_bytes"}
+                        and action != "install"
+                    )
+                    res = self.manage(action, success=expect_success)
+                    if variant in {"true_change", "truncated_json"}:
+                        self.assertIn("内容较登记时已变化", res.stderr)
+                        self.assertNotIn("内容与原清单一致", res.stderr)
+                        self.assertTrue(record.is_file())
+                        live_receipt.write_bytes(compact_bytes)
+                        restored = self.manage("install", success=False)
+                        self.assertIn(
+                            f"本轮冲突涉及的现行受管文件（内容与原清单一致）：{live_receipt}",
+                            restored.stderr,
+                        )
+                        self.assertNotIn("内容较登记时已变化", restored.stderr)
+                        self.assertFalse(record.exists())
+                        self.assertFalse(reported_record.exists())
+                    else:
+                        self.assertIn(
+                            f"本轮冲突涉及的现行受管文件（内容与原清单一致）：{live_receipt}",
+                            res.stderr,
+                        )
+                        self.assertNotIn("内容较登记时已变化", res.stderr)
+                        self.assertFalse(record.exists())
+                        self.assertFalse(reported_record.exists())
+                        followup_action = "install" if action == "uninstall" else "update"
+                        followup = self.manage(followup_action, success=True)
+                        self.assertNotIn("内容较登记时已变化", followup.stderr)
+                        self.assertNotIn("路径已移动", followup.stderr)
+                        self.assertNotIn(str(live_receipt), followup.stderr)
+                        if action == "uninstall":
+                            self.assertEqual(followup.stderr, "")
+
+        with self.subTest(case="archived_original_reference_receipt_keeps_raw_byte_check"):
+            self.prefix = manage_install.prefix_path(
+                self.root / "archived-original-ref-receipt"
+            )
+            self.install_previous_release()
+            old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+            canonical_bytes = manage_install.receipt_bytes(old_files)
+            canonical_hash = manage_install.digest(canonical_bytes)
+            compact_bytes = json.dumps(
+                {"schema": 1, "files": old_files},
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            retained_root = self.base.parent / f"{manage_install.PRESERVED_PREFIX}{'7' * 32}"
+            archived_receipt = retained_root / ".preserved-concurrent-edit/receipt.json"
+            archived_receipt.parent.mkdir(parents=True)
+            archived_receipt.write_bytes(compact_bytes)
+            manage_install._ensure_conflict_transaction_id(
+                retained_root,
+                write_marker=True,
+                preferred="g" * 32,
+            )
+            manage_install._write_conflict_delivery_entries(
+                self.prefix,
+                manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [
+                    {
+                        "path": str(
+                            self.base
+                            / manage_install.TRANSACTION
+                            / ".preserved-concurrent-edit/receipt.json"
+                        ),
+                        "relative": ".preserved-concurrent-edit/receipt.json",
+                        "hash": canonical_hash,
+                        "transaction_id": "g" * 32,
+                        "retained_root": str(retained_root),
+                        "role": "original_reference",
+                        "slot": manage_install.RECEIPT.as_posix(),
+                        "original_hash": canonical_hash,
+                    }
+                ],
+                "冲突待提示记录",
+            )
+            record = (
+                self.base
+                / manage_install.PRESERVED_DIR
+                / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            )
+            rendered = self._replay_conflict_output(self.prefix)
+            self.assertIn("内容较登记时已变化", rendered)
+            self.assertIn(str(archived_receipt), rendered)
+            self.assertTrue(record.is_file())
+            self.assertEqual(archived_receipt.read_bytes(), compact_bytes)
+
+    def test_corrupt_conflict_delivery_role_reports_install_error_without_traceback(self):
+        valid_entry = {
+            "path": "/tmp/placeholder",
+            "relative": None,
+            "hash": "a" * 64,
+            "transaction_id": "b" * 32,
+            "retained_root": None,
+            "role": "preserved_edit",
+            "slot": "bin/今日运势",
+            "original_hash": "c" * 64,
+        }
+        bad_roles: tuple[object, ...] = ([], {})
+        for record_kind in ("pending", "reported"):
+            for bad_role in bad_roles:
+                for action in ("install", "update", "uninstall"):
+                    with self.subTest(platform="macos", record_kind=record_kind, bad_role=type(bad_role).__name__, action=action):
+                        self.prefix = manage_install.prefix_path(
+                            self.root / f"bad-role-{record_kind}-{type(bad_role).__name__}-{action}"
+                        )
+                        self.install_previous_release()
+                        live_before = self.launcher.read_bytes()
+                        delivery_dir = self.base / manage_install.PRESERVED_DIR
+                        delivery_dir.mkdir(parents=True)
+                        bad_entry = dict(valid_entry, path=str(self.launcher), role=bad_role)
+                        if record_kind == "pending":
+                            target_file = delivery_dir / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                        else:
+                            (delivery_dir / manage_install.CONFLICT_DELIVERY_PENDING_RECORD).write_text(
+                                json.dumps({"schema": 2, "entries": [dict(valid_entry, path=str(self.launcher))]}),
+                                encoding="utf-8",
+                            )
+                            target_file = delivery_dir / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD
+                        payload_text = json.dumps({"schema": 2, "entries": [bad_entry]}, ensure_ascii=False)
+                        target_file.write_text(payload_text, encoding="utf-8")
+
+                        res = self.manage(action, success=False)
+                        self.assertNotIn("Traceback", res.stderr)
+                        self.assertNotIn("TypeError", res.stderr)
+                        self.assertIn(str(target_file), res.stderr)
+                        self.assertIn("条目字段损坏", res.stderr)
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), payload_text)
+                        self.assertEqual(self.launcher.read_bytes(), live_before)
+
+        win_launcher = Path("bin/daily-fortune.cmd")
+        win_patches: dict[str, Any] = dict(
+            WINDOWS=True,
+            COMMAND="daily-fortune",
+            BASE=Path(),
+            APP=Path("app"),
+            STATE=Path("state"),
+            RECEIPT=Path("receipt.json"),
+            LAUNCHER=win_launcher,
+            REQUIRED={win_launcher.as_posix(), "app/main.py", "app/daily_fortune/__init__.py"},
+            PACKAGE_FILE=manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z"),
+            INSTALL_SCRIPT=".\\install.ps1",
+            installation_lock=lambda _prefix: nullcontext(),
+        )
+        with patch.multiple(manage_install, **win_patches), patch.object(
+            manage_install.shutil, "which", return_value=None
+        ):
+            for bad_role in bad_roles:
+                for action in ("install", "update", "uninstall"):
+                    with self.subTest(platform="win_sim", bad_role=type(bad_role).__name__, action=action):
+                        win_prefix = manage_install.prefix_path(
+                            self.root / f"win-bad-role-{type(bad_role).__name__}-{action}"
+                        )
+                        (win_prefix / "bin").mkdir(parents=True)
+                        (win_prefix / manage_install.LOCK_NAME).write_bytes(b"")
+                        live_cmd = win_prefix / win_launcher
+                        live_cmd.write_bytes(b"@echo off\r\n")
+                        delivery_dir = win_prefix / manage_install.PRESERVED_DIR
+                        delivery_dir.mkdir()
+                        target_file = delivery_dir / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                        payload_text = json.dumps(
+                            {
+                                "schema": 2,
+                                "entries": [
+                                    dict(
+                                        valid_entry,
+                                        path=str(live_cmd),
+                                        role=bad_role,
+                                        slot=win_launcher.as_posix(),
+                                    )
+                                ],
+                            },
+                            ensure_ascii=False,
+                        )
+                        target_file.write_text(payload_text, encoding="utf-8")
+                        self.assertFalse(manage_install._has_recoverable_windows_state(win_prefix))
+
+                        stdout, stderr = io.StringIO(), io.StringIO()
+                        with patch.object(
+                            sys, "argv", ["manage_install.py", action, "--prefix", str(win_prefix)]
+                        ), patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                            self.assertEqual(manage_install.main(), 1)
+                        rendered = stderr.getvalue()
+                        self.assertNotIn("Traceback", rendered)
+                        self.assertNotIn("TypeError", rendered)
+                        if action == "install":
+                            self.assertIn("拒绝覆盖", rendered)
+                        else:
+                            self.assertIn(str(target_file), rendered)
+                            self.assertIn("条目字段损坏", rendered)
+                        self.assertEqual(target_file.read_text(encoding="utf-8"), payload_text)
+                        self.assertEqual(live_cmd.read_bytes(), b"@echo off\r\n")
+
+    def _prepare_two_edit_conflict(self, name):
+        self.prefix = manage_install.prefix_path(self.root / name)
+        self.install_previous_release()
+        old_files = manage_install.read_receipt(self.prefix / manage_install.RECEIPT)
+        original = self.launcher.read_bytes()
+        new_files = dict(old_files)
+        new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"new launcher\n")
+        pending = self.base / manage_install.TRANSACTION
+        conflict_root = pending / ".preserved-concurrent-edit"
+        archived = conflict_root / manage_install.LAUNCHER
+        archived.parent.mkdir(parents=True)
+        archived_bytes = original + b"\n# archived edit\n"
+        archived.write_bytes(archived_bytes)
+        suffixed = archived.with_name(f"{archived.name}-{'e' * 32}")
+        suffixed.write_bytes(original)
+        external = (
+            self.prefix
+            / manage_install.LAUNCHER.parent
+            / manage_install.BIN_PRESERVED_DIR
+            / f"{manage_install.PRESERVED_PREFIX}{'9' * 32}"
+            / manage_install.LAUNCHER.name
+        )
+        external.parent.mkdir(parents=True)
+        external.write_bytes(original)
+        live_bytes = original + b"\n# live edit\n"
+        self.launcher.write_bytes(live_bytes)
+        journal = manage_install._Journal(
+            old_files=old_files,
+            new_files=new_files,
+            backup_id="d" * 32,
+        )
+        kwargs: dict[str, Any] = dict(
+            journal=journal,
+            old_files=old_files,
+            new_files=new_files,
+            concurrent_modified={self.launcher},
+            external_preserved=(external,),
+            preserved_sources=(),
+        )
+        return pending, kwargs, {
+            "original": original,
+            "archived": archived_bytes,
+            "live": live_bytes,
+        }
+
+    def _assert_two_edit_report(self, stderr, expected):
+        lines = stderr.splitlines()
+        self.assertNotIn("另一份编辑", stderr)
+        live = [line for line in lines if "本轮冲突的现行受管文件编辑位于：" in line]
+        self.assertEqual(len(live), 1, stderr)
+        self.assertEqual(Path(live[0].split("：", 1)[1]), self.launcher)
+        self.assertEqual(self.launcher.read_bytes(), expected["live"])
+        archived = [line for line in lines if "本轮冲突的归档编辑已保留至：" in line]
+        self.assertEqual(len(archived), 1, stderr)
+        self.assertEqual(Path(archived[0].split("：", 1)[1]).read_bytes(), expected["archived"])
+        references = [line for line in lines if "原始清单参考副本（未被修改）已保留至：" in line]
+        self.assertEqual(len(references), 2, stderr)
+        for line in references:
+            self.assertEqual(Path(line.split("：", 1)[1]).read_bytes(), expected["original"])
+            self.assertNotIn("编辑已保留", line.replace("原始清单参考副本", ""))
+
+    def test_conflict_delivery_distinguishes_two_real_edits_from_original_reference(self):
+        with self.subTest(case="uninterrupted abort message"):
+            pending, kwargs, expected = self._prepare_two_edit_conflict("two-edits-direct")
+            output = io.StringIO()
+            with redirect_stderr(output), self.assertRaises(
+                manage_install._ConcurrentModificationError
+            ) as caught:
+                manage_install._raise_recovered_concurrent_abort(self.prefix, pending, **kwargs)
+            message = str(caught.exception)
+            self.assertIn(str(self.launcher), message)
+            self.assertIn("归档编辑已保留至：", message)
+            self.assertIn("原始清单参考副本（未被修改）：", message)
+            self.assertNotIn("另一份编辑", message)
+            archived_part = message.split("归档编辑已保留至：", 1)[1].split("；", 1)[0]
+            self.assertEqual(Path(archived_part.split("、")[0]).read_bytes(), expected["archived"])
+            self.assertEqual(len(archived_part.split("、")), 1)
+            reference_part = message.split("原始清单参考副本（未被修改）：", 1)[1].split("）", 1)[0]
+            for path in reference_part.split("、"):
+                self.assertEqual(Path(path).read_bytes(), expected["original"])
+            self.assertEqual(len(reference_part.split("、")), 2)
+            self._assert_two_edit_report(output.getvalue(), expected)
+
+        real_rename = manage_install.rename_exclusive
+        real_retire = manage_install.retire_change
+        for interruption in ("after_retire_rename", "after_retire_return"):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(interruption=interruption, action=action):
+                    pending, kwargs, expected = self._prepare_two_edit_conflict(
+                        f"two-edits-{interruption}-{action}"
+                    )
+
+                    def rename_then_interrupt(source, target, pending=pending):
+                        real_rename(source, target)
+                        if Path(source) == pending:
+                            raise KeyboardInterrupt
+
+                    def retire_then_interrupt(*args, **retire_kwargs):
+                        real_retire(*args, **retire_kwargs)
+                        raise KeyboardInterrupt
+
+                    if interruption == "after_retire_rename":
+                        hook = patch.object(manage_install, "rename_exclusive", rename_then_interrupt)
+                    else:
+                        hook = patch.object(manage_install, "retire_change", retire_then_interrupt)
+                    with hook, redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                        manage_install._raise_recovered_concurrent_abort(
+                            self.prefix, pending, **kwargs
+                        )
+                    self.assertFalse(pending.exists())
+                    record = (
+                        self.base
+                        / manage_install.PRESERVED_DIR
+                        / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    )
+                    self.assertTrue(record.is_file())
+                    retry = self.manage(action, success=False)
+                    self._assert_two_edit_report(retry.stderr, expected)
+                    self.assertFalse(record.exists())
+
+    def test_clean_maintenance_does_not_create_conflict_delivery_directory(self):
+        self.prefix = self.root / "clean-no-delivery-directory"
+        delivery = self.base / manage_install.PRESERVED_DIR
+        for action in ("install", "update", "uninstall"):
+            self.manage(action)
+            self.assertFalse(delivery.exists(), action)
+
+    def test_windows_install_preflight_replays_pending_conflict_delivery_and_rejects_invalid(self):
+        win_launcher = Path("bin/daily-fortune.cmd")
+        patches: dict[str, Any] = dict(
+            WINDOWS=True,
+            COMMAND="daily-fortune",
+            BASE=Path(),
+            APP=Path("app"),
+            STATE=Path("state"),
+            RECEIPT=Path("receipt.json"),
+            LAUNCHER=win_launcher,
+            REQUIRED={win_launcher.as_posix(), "app/main.py", "app/daily_fortune/__init__.py"},
+            PACKAGE_FILE=manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z"),
+            INSTALL_SCRIPT=".\\install.ps1",
+            installation_lock=lambda _prefix: nullcontext(),
+        )
+        original = b"@echo off\r\nrem original reference\r\n"
+        old_hash = manage_install.digest(original)
+
+        def build(name, *, stage=True):
+            prefix = manage_install.prefix_path(self.root / name)
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / manage_install.LOCK_NAME).write_bytes(b"")
+            live = prefix / win_launcher
+            live.write_bytes(original + b"rem live edit\r\n")
+            if not stage:
+                return prefix
+            pending = prefix / manage_install.TRANSACTION
+            internal = pending / ".preserved-concurrent-edit" / win_launcher
+            internal.parent.mkdir(parents=True)
+            internal.write_bytes(original + b"rem archived edit\r\n")
+            reference = (
+                prefix
+                / "bin"
+                / manage_install.BIN_PRESERVED_DIR
+                / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+                / win_launcher.name
+            )
+            reference.parent.mkdir(parents=True)
+            reference.write_bytes(original)
+            slot = win_launcher.as_posix()
+            manage_install._stage_conflict_delivery(
+                prefix,
+                pending,
+                [live, internal, reference],
+                transaction_id="c" * 32,
+                metadata={
+                    live: ("current_edit", slot, old_hash),
+                    internal: ("preserved_edit", slot, old_hash),
+                    reference: ("original_reference", slot, old_hash),
+                },
+            )
+            retained = prefix / manage_install.PRESERVED_DIR / (
+                f"{manage_install.PRESERVED_PREFIX}{'b' * 32}"
+            )
+            manage_install._bind_conflict_delivery_destination(prefix, retained, "c" * 32)
+            pending.rename(retained)
+            return prefix
+
+        with patch.multiple(manage_install, **patches), patch.object(
+            manage_install.shutil, "which", return_value=None
+        ):
+            for action in ("install", "update", "uninstall"):
+                with self.subTest(action=action):
+                    prefix = build(f"win-conflict-{action}")
+                    record = prefix / manage_install.PRESERVED_DIR / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                    self.assertTrue(manage_install._has_valid_pending_conflict_delivery(prefix))
+                    calls: list[Path] = []
+
+                    def refuse(target_prefix, calls=calls):
+                        calls.append(target_prefix)
+                        raise manage_install.InstallError("拒绝覆盖（测试占位）")
+
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with patch.object(manage_install, action, side_effect=refuse), patch.object(
+                        sys, "argv", ["manage_install.py", action, "--prefix", str(prefix)]
+                    ), patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                        self.assertEqual(manage_install.main(), 1)
+                    rendered = stderr.getvalue()
+                    self.assertEqual(calls, [prefix])
+                    self.assertIn("本轮冲突的现行受管文件编辑位于：", rendered)
+                    self.assertIn("本轮冲突的归档编辑已保留至：", rendered)
+                    self.assertIn("原始清单参考副本（未被修改）已保留至：", rendered)
+                    self.assertNotIn("另一份编辑", rendered)
+                    self.assertLess(
+                        rendered.index("现行受管文件编辑"),
+                        rendered.index("拒绝覆盖（测试占位）"),
+                    )
+                    self.assertFalse(record.exists())
+                    self.assertEqual((prefix / win_launcher).read_bytes(), original + b"rem live edit\r\n")
+
+            with self.subTest(case="invalid records are not recoverable state"):
+                valid = build("win-conflict-invalid-missing-lock")
+                (valid / manage_install.LOCK_NAME).unlink()
+                self.assertFalse(manage_install._has_recoverable_windows_state(valid))
+
+                if sys.platform != "win32":
+                    symlinked = build("win-conflict-invalid-symlink")
+                    moved = self.root / "win-conflict-outside-delivery"
+                    (symlinked / manage_install.PRESERVED_DIR).rename(moved)
+                    (symlinked / manage_install.PRESERVED_DIR).symlink_to(
+                        moved, target_is_directory=True
+                    )
+                    self.assertFalse(manage_install._has_recoverable_windows_state(symlinked))
+
+                none = build("win-conflict-invalid-none", stage=False)
+                self.assertFalse(manage_install._has_recoverable_windows_state(none))
+
+                empty = build("win-conflict-invalid-empty", stage=False)
+                manage_install._write_conflict_delivery_entries(
+                    empty,
+                    manage_install.CONFLICT_DELIVERY_PENDING_RECORD,
+                    manage_install.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                    [],
+                    "冲突待提示记录",
+                )
+                self.assertFalse(manage_install._has_recoverable_windows_state(empty))
+
+                corrupt = build("win-conflict-invalid-corrupt", stage=False)
+                delivery = corrupt / manage_install.PRESERVED_DIR
+                delivery.mkdir()
+                record = delivery / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+                record.write_text("{", encoding="utf-8")
+                self.assertFalse(manage_install._has_recoverable_windows_state(corrupt))
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(
+                    sys, "argv", ["manage_install.py", "install", "--prefix", str(corrupt)]
+                ), patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+                    self.assertEqual(manage_install.main(), 1)
+                self.assertIn("拒绝覆盖", stderr.getvalue())
+                self.assertEqual(record.read_text(encoding="utf-8"), "{")
+
+    def test_historical_archive_missing_before_and_after_first_print_reports_factual_status(self):
+        for interruption in ("before_first_print", "after_print_before_reported"):
+            for move_kind in ("file", "parent_directory"):
+                with self.subTest(interruption=interruption, move=move_kind):
+                    prefix = self.root / f"historical-factual-{interruption}-{move_kind}"
+                    bin_preserved = (
+                        prefix / manage_install.LAUNCHER.parent / manage_install.BIN_PRESERVED_DIR
+                    )
+                    missing_dir = bin_preserved / f"{manage_install.PRESERVED_PREFIX}{'1' * 32}"
+                    kept_dir = bin_preserved / f"{manage_install.PRESERVED_PREFIX}{'2' * 32}"
+                    missing = missing_dir / manage_install.LAUNCHER.name
+                    kept = kept_dir / manage_install.LAUNCHER.name
+                    for target, data in ((missing, b"first archive\n"), (kept, b"second archive\n")):
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(data)
+                    pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+                    conflict_root = pending / ".preserved-concurrent-edit"
+                    conflict_root.mkdir(parents=True)
+                    for historical in (missing, kept):
+                        manage_install._record_historical_external_pending(conflict_root, historical)
+                        manage_install._record_historical_external_preserved(conflict_root, historical)
+                    if interruption == "after_print_before_reported":
+                        first = io.StringIO()
+                        with patch.object(
+                            manage_install,
+                            "_record_historical_external_reported",
+                            side_effect=KeyboardInterrupt,
+                        ), redirect_stderr(first), self.assertRaises(KeyboardInterrupt):
+                            manage_install._collect_preserved_concurrent_targets(
+                                prefix, pending, set(), []
+                            )
+                        self.assertIn(f"发现归属不明的早期冲突归档（可能来自旧事务，不作为本轮编辑，请人工核对）：{missing}", first.getvalue())
+                        self.assertNotIn("先前已提示", first.getvalue())
+                        self.assertNotIn("视为用户已处理", first.getvalue())
+                        reported = conflict_root / manage_install.HISTORICAL_EXTERNAL_REPORTED_RECORD
+                        self.assertNotIn(str(missing), reported.read_text(encoding="utf-8") if reported.exists() else "")
+                    if move_kind == "file":
+                        missing.rename(missing.with_name("saved-by-user"))
+                    else:
+                        missing_dir.rename(missing_dir.with_name("saved-dir-by-user"))
+
+                    retry = io.StringIO()
+                    concurrent: set[Path] = set()
+                    with redirect_stderr(retry):
+                        manage_install._collect_preserved_concurrent_targets(
+                            prefix, pending, concurrent, []
+                        )
+                    retry_rendered = retry.getvalue()
+                    self.assertIn(f"历史冲突归档已不在原位置，已记录该状态：{missing}", retry_rendered)
+                    self.assertNotIn("先前已提示", retry_rendered)
+                    self.assertNotIn("视为用户已处理", retry_rendered)
+                    self.assertIn(str(kept), retry_rendered)
+                    self.assertEqual(concurrent, {prefix / manage_install.LAUNCHER})
+                    self.assertEqual(kept.read_bytes(), b"second archive\n")
+                    self.assertEqual(
+                        json.loads((conflict_root / manage_install.HISTORICAL_EXTERNAL_PENDING_RECORD).read_text(encoding="utf-8")),
+                        [],
+                    )
+                    self.assertEqual(
+                        set(json.loads((conflict_root / manage_install.HISTORICAL_EXTERNAL_REPORTED_RECORD).read_text(encoding="utf-8"))),
+                        {str(missing), str(kept)},
+                    )
+
+        for action in ("install", "update", "uninstall"):
+            with self.subTest(entrypoint=action):
+                self.prefix = manage_install.prefix_path(
+                    self.root / f"historical-factual-entry-{action}"
+                )
+                self.install_previous_release()
+                crashed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+pending = prefix / manage_install.BASE / manage_install.TRANSACTION
+orig_rename = manage_install.rename_exclusive
+
+def stop_on_pending(source, target):
+    orig_rename(source, target)
+    if Path(target) == pending:
+        os._exit(73)
+
+manage_install.rename_exclusive = stop_on_pending
+raise SystemExit(manage_install.main())
+""",
+                        "update",
+                        "--prefix",
+                        str(self.prefix),
+                    ],
+                    cwd=ROOT,
+                    env=self.env,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                pending = self.base / manage_install.TRANSACTION
+                conflict_root = pending / ".preserved-concurrent-edit"
+                conflict_root.mkdir(parents=True, exist_ok=True)
+                bin_preserved = (
+                    self.prefix / manage_install.LAUNCHER.parent / manage_install.BIN_PRESERVED_DIR
+                )
+                missing = (
+                    bin_preserved
+                    / f"{manage_install.PRESERVED_PREFIX}{'3' * 32}"
+                    / manage_install.LAUNCHER.name
+                )
+                kept = (
+                    bin_preserved
+                    / f"{manage_install.PRESERVED_PREFIX}{'4' * 32}"
+                    / manage_install.LAUNCHER.name
+                )
+                for target, data in ((missing, b"missing archive\n"), (kept, b"kept archive\n")):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                    manage_install._record_historical_external_pending(conflict_root, target)
+                    manage_install._record_historical_external_preserved(conflict_root, target)
+                missing.rename(missing.with_name("moved-by-user"))
+                live_edit = self.launcher.read_bytes() + b"\n# live edit during historical notice\n"
+                self.launcher.write_bytes(live_edit)
+
+                result = self.manage(action, success=False)
+                self.assertIn(
+                    f"历史冲突归档已不在原位置，已记录该状态：{missing}",
+                    result.stderr,
+                )
+                self.assertNotIn("先前已提示", result.stderr)
+                self.assertNotIn("视为用户已处理", result.stderr)
+                self.assertIn(str(kept), result.stderr)
+                self.assertEqual(kept.read_bytes(), b"kept archive\n")
+                self.assertEqual(self.launcher.read_bytes(), live_edit)
+                self.assertFalse(pending.exists())
 
     @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
     def test_unlink_preserved_notice_is_reprinted_and_guard_is_reaped(self):

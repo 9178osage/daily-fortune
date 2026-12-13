@@ -6119,6 +6119,54 @@ raise SystemExit(manage_install.main())
                 self.manage("uninstall")
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_loaded_dispatcher_survives_flat_rollback_only_with_verified_old_package(self):
+        self.install_previous_release()
+        golden = self.run_installed("--full", "--plain", "--date", "2026-11-08")
+        entry = self.base / "app/main.py"
+        prefix = manage_install.prefix_path(self.prefix)
+        receipt = self.base / "receipt.json"
+        dispatcher = self.root / "loaded.py"
+        retire = manage_install.retire_change
+
+        def fail_backup(*args, **kwargs):
+            if kwargs.get("keep_backup"):
+                dispatcher.write_bytes(entry.read_bytes())
+                raise OSError("rollback after dispatch")
+            return retire(*args, **kwargs)
+
+        with patch.dict(os.environ, self.env), patch.object(manage_install, "retire_change", fail_backup):
+            with self.assertRaisesRegex(manage_install.InstallError, "rollback after dispatch"):
+                manage_install.update(prefix)
+        self.assertFalse((entry.parent / "releases").exists())
+        self.assertEqual(dispatcher.read_bytes(), manage_install._trampoline_bytes())
+
+        # Resume the exact dispatcher bytes read just before the rollback,
+        # with the original path in __file__ and an isolated interpreter.
+        def resume():
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 "import sys; src=sys.argv.pop(1); __file__=sys.argv.pop(1); "
+                 "exec(compile(open(src, 'rb').read(), __file__, 'exec'))",
+                 str(dispatcher), str(entry), "--full", "--plain", "--date", "2026-11-08"],
+                env=dict(self.env, DAILY_FORTUNE_HOME=str(self.base / "state")),
+                text=True, capture_output=True, timeout=15,
+            )
+
+        result = resume()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, golden)
+        original = receipt.read_bytes()
+        receipt.write_bytes(manage_install.receipt_bytes({
+            **manage_install.read_receipt(receipt),
+            **{key: manage_install.digest(raw) for key, raw in manage_install.application_payloads().items()},
+        }))
+        self.assertIn("FileNotFoundError", resume().stderr)
+        receipt.write_bytes(original)
+        with (entry.parent / "daily_fortune/cli.py").open("a", encoding="utf-8") as stream:
+            stream.write("\n# modified\n")
+        self.assertIn("FileNotFoundError", resume().stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_update_from_previous_release_keeps_app_available_at_every_switch_step(self):
         self.install_previous_release()
         self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
@@ -6200,6 +6248,96 @@ raise SystemExit(code)
         self.manage("uninstall")
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_migrated_flat_modules_remain_manifest_checked_until_uninstall(self):
+        self.install_previous_release()
+        receipt = self.base / "receipt.json"
+        package = self.base / "app/daily_fortune"
+        before = {
+            path.relative_to(self.prefix).as_posix(): manage_install.digest(path.read_bytes())
+            for path in package.iterdir()
+        }
+        self.manage("update")
+        current = receipt.read_bytes()
+        manifest = json.loads(current)
+        self.assertEqual(manifest["schema"], 2)
+        self.assertEqual(
+            {k: v for k, v in manifest["files"].items() if (self.prefix / k).parent == package},
+            before,
+        )
+        self.assertTrue(any("/releases/" in k for k in manifest["files"]))
+
+        # Schema 1 still rejects a mixture of flat and versioned modules.
+        receipt.write_text(json.dumps(dict(manifest, schema=1)), encoding="utf-8")
+        self.assertIn("清单格式不受支持", self.manage("update", success=False).stderr)
+        receipt.write_bytes(current)
+        module = package / "render.py"
+        original = module.read_bytes()
+        edited = original + b"\n# keep local changes\n"
+        module.write_bytes(edited)
+        for action in ("update", "uninstall"):
+            rejected = self.manage(action, success=False)
+            self.assertIn("render.py", rejected.stderr)
+            self.assertEqual(module.read_bytes(), edited)
+            self.assertEqual(receipt.read_bytes(), current)
+            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+        module.write_bytes(original)
+        self.manage("uninstall")
+        self.assertFalse(package.parent.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_unsupported_exchange_or_metadata_never_vacates_entry_points(self):
+        orig_swap = manage_install.rename_swap
+        orig_copy = manage_install._copy_file_metadata
+        orig_rename = manage_install.rename_exclusive
+
+        def check_abort(slot: Path, fail_metadata: bool) -> None:
+            self.prefix = self.root / f"unsupported-{slot.name}-{fail_metadata}"
+            self.install_previous_release()
+            prefix = manage_install.prefix_path(self.prefix)
+            blocked = prefix / slot
+            old_files = manage_install.check_installation(prefix)
+            failures: list[Path] = []
+            moved_out: list[Path] = []
+
+            def copy_metadata(source, target):
+                if fail_metadata and source == blocked:
+                    failures.append(source)
+                    raise OSError(errno.ENOTSUP, "metadata unavailable")
+                orig_copy(source, target)
+
+            def exchange(source, target):
+                if not fail_metadata and target == blocked:
+                    failures.append(target)
+                    raise OSError(errno.ENOTSUP, "exchangedata unavailable")
+                orig_swap(source, target)
+
+            def record_move(source, target):
+                if source in (prefix / manage_install.LAUNCHER, prefix / manage_install.APP / "main.py"):
+                    moved_out.append(source)
+                orig_rename(source, target)
+
+            with (
+                patch.dict(os.environ, {"PYTHON": sys.executable}),
+                patch.object(manage_install, "rename_swap", side_effect=OSError(errno.ENOTSUP, "no swap")),
+                patch.object(manage_install, "_copy_file_metadata", side_effect=copy_metadata),
+                patch.object(manage_install, "_exchange_data", side_effect=exchange),
+                patch.object(manage_install, "rename_exclusive", side_effect=record_move),
+                redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(manage_install.InstallError, "已恢复原版本"),
+            ):
+                manage_install.update(prefix)
+            self.assertEqual(failures, [blocked])
+            self.assertEqual(moved_out, [])
+            self.assertEqual(manage_install.check_installation(prefix), old_files)
+            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
+            self.manage("uninstall")
+
+        for slot in (manage_install.LAUNCHER, manage_install.APP / "main.py"):
+            for fail_metadata in (False, True):
+                with self.subTest(slot=slot.name, fail_metadata=fail_metadata):
+                    check_abort(slot, fail_metadata)
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_update_swap_crash_recovery_and_fallback_launcher_wait(self):
         import time
 
@@ -6264,6 +6402,7 @@ from scripts import manage_install
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
+manage_install._exchange_data = manage_install.rename_swap
 manage_install.rename_swap = unsupported_swap
 raise SystemExit(manage_install.main())
 """
@@ -6657,6 +6796,7 @@ def stop_rename(source, target):
     if stop_move > 0 and moves == stop_move:
         os._exit(73)
 
+manage_install._exchange_data = manage_install.rename_swap
 manage_install.rename_swap = unsupported_swap
 manage_install.rename_exclusive = stop_rename
 raise SystemExit(manage_install.main())
@@ -6729,17 +6869,13 @@ tx_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
 old_expected = sys.argv.pop(1)
 new_expected = sys.argv.pop(1)
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
-managed_slots = {launcher, app_main, receipt}
+orig_swap = manage_install.rename_swap
 in_switch = False
-in_slot_handoff = False
 main_cutover = False
+receipt_gap = False
 probes = 0
-replace_calls = 0
-main_handoffs = 0
-launcher_handoffs = 0
+exchanges = []
 receipt_gap_probes = 0
-receipt_gap_ok = 0
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
@@ -6748,70 +6884,54 @@ def assert_boundary(stage):
     global probes
     assert app_main.is_file(), f"main.py missing at {stage}"
     assert launcher.is_file(), f"launcher missing at {stage}"
-    assert receipt.is_file(), f"receipt missing at {stage}"
+    assert receipt.is_file() == (not receipt_gap), f"unexpected receipt at {stage}"
     proc = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"launcher rc={proc.returncode} at {stage}: {proc.stderr}"
     expected = new_expected if main_cutover else old_expected
     assert proc.stdout.strip() == expected, f"unexpected output at {stage}: {proc.stdout!r} != {expected!r}"
     probes += 1
 
-def wrapped_replace(source, target):
-    global main_cutover, replace_calls
-    replace_calls += 1
-    if in_switch:
-        assert_boundary(f"before_replace:{Path(target).name}")
-    orig_replace(source, target)
-    if Path(target) == app_main:
+def unexpected_replace(source, target):
+    raise AssertionError(f"unexpected replace_file: {source} -> {target}")
+
+def wrapped_exchange(source, target):
+    global main_cutover
+    assert in_switch and target in (launcher, app_main), target
+    assert_boundary(f"before_exchange:{target.name}")
+    # APFS has renamex_np. Use it to exercise the fallback exchange protocol.
+    orig_swap(source, target)
+    exchanges.append(target)
+    if target == app_main:
         main_cutover = True
-    if in_switch:
-        assert_boundary(f"after_replace:{Path(target).name}")
+    assert_boundary(f"after_exchange:{target.name}")
 
 def wrapped_rename(source, target):
-    global in_switch, main_cutover, in_slot_handoff, main_handoffs, launcher_handoffs, receipt_gap_probes, receipt_gap_ok
-    src_p = Path(source)
-    dst_p = Path(target)
-    entering_handoff = in_switch and src_p in managed_slots
-    leaving_handoff = in_switch and dst_p in managed_slots
-    if in_switch and not in_slot_handoff:
-        assert_boundary(f"before_rename:{dst_p.name}")
-    if entering_handoff:
-        in_slot_handoff = True
-        if src_p == app_main:
-            main_handoffs += 1
-        elif src_p == launcher:
-            launcher_handoffs += 1
+    global in_switch, main_cutover, receipt_gap, receipt_gap_probes
+    if in_switch:
+        assert_boundary(f"before_rename:{target.name}")
+        assert source not in (launcher, app_main), source
     orig_rename(source, target)
-    if dst_p == tx_dir:
+    if target == tx_dir:
         in_switch = True
     elif in_switch:
-        if (
-            in_slot_handoff
-            and src_p == receipt
-            and main_handoffs == 0
-            and launcher_handoffs == 0
-        ):
-            receipt_gap_probes += 1
-            proc = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, timeout=15)
-            if proc.returncode == 0 and proc.stdout.strip() == new_expected:
-                receipt_gap_ok += 1
-        if src_p.parent == prefix / manage_install.APP / "releases" and dst_p.is_relative_to(tx_dir):
+        if source.parent == app_main.parent / "releases" and target.is_relative_to(tx_dir):
             main_cutover = True
-        if leaving_handoff:
-            in_slot_handoff = False
-            if dst_p == app_main:
-                main_cutover = True
-        if not in_slot_handoff:
-            assert_boundary(f"after_rename:{dst_p.name}")
+        if source == receipt:
+            receipt_gap = True
+            receipt_gap_probes += 1
+        elif target == receipt:
+            receipt_gap = False
+        assert_boundary(f"after_rename:{target.name}")
 
 manage_install.rename_swap = unsupported_swap
-manage_install.replace_file = wrapped_replace
+manage_install._exchange_data = wrapped_exchange
+manage_install.replace_file = unexpected_replace
 manage_install.rename_exclusive = wrapped_rename
 code = manage_install.main()
-assert replace_calls == 0, f"unexpected replace_file calls: {replace_calls}"
+assert not receipt_gap and receipt_gap_probes == 1, receipt_gap_probes
 print(f"PROBES={probes}")
-print(f"MAIN_HANDOFFS={main_handoffs}")
-print(f"LAUNCHER_HANDOFFS={launcher_handoffs}")
-print(f"RECEIPT_GAP={receipt_gap_ok}/{receipt_gap_probes}")
+print(f"MAIN_EXCHANGES={exchanges.count(app_main)}")
+print(f"LAUNCHER_EXCHANGES={exchanges.count(launcher)}")
 raise SystemExit(code)
 """
         expected_v1 = "今日运势 1.6.1"
@@ -6828,7 +6948,9 @@ raise SystemExit(code)
         )
         self.assertEqual(upd_150.returncode, 0, upd_150.stdout + upd_150.stderr)
         self.assertIn("更新完成", upd_150.stdout)
-        self.assertIn("PROBES=12", upd_150.stdout)
+        self.assertIn("PROBES=18", upd_150.stdout)
+        self.assertIn("MAIN_EXCHANGES=1", upd_150.stdout)
+        self.assertIn("LAUNCHER_EXCHANGES=1", upd_150.stdout)
         compile((self.base / "app/main.py").read_text(encoding="utf-8"), str(self.base / "app/main.py"), "exec")
         sh_check = subprocess.run(["/bin/sh", "-n", str(self.launcher)], capture_output=True, text=True, timeout=15)
         self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
@@ -6859,12 +6981,10 @@ raise SystemExit(code)
                     cwd=source_162, env=env_update, text=True, capture_output=True, timeout=60,
                 )
                 self.assertEqual(upd_162.returncode, 0, upd_162.stdout + upd_162.stderr)
-                expected_probes = "PROBES=10" if launcher_changes else "PROBES=8"
+                expected_probes = "PROBES=14" if launcher_changes else "PROBES=10"
                 self.assertIn(expected_probes, upd_162.stdout)
-                self.assertIn("MAIN_HANDOFFS=0", upd_162.stdout)
-                if not launcher_changes:
-                    self.assertIn("LAUNCHER_HANDOFFS=0", upd_162.stdout)
-                    self.assertIn("RECEIPT_GAP=1/1", upd_162.stdout)
+                self.assertIn("MAIN_EXCHANGES=0", upd_162.stdout)
+                self.assertIn(f"LAUNCHER_EXCHANGES={int(launcher_changes)}", upd_162.stdout)
                 self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.2")
                 self.manage("uninstall")
 
@@ -6900,13 +7020,13 @@ raise SystemExit(manage_install.main())
             cwd=source_162, env=dict(self.env, PYTHON=str(alt_python_1)), text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(gap_crashed.returncode, 73, gap_crashed.stdout + gap_crashed.stderr)
-        self.assertFalse((self.base / manage_install.RECEIPT).exists())
+        self.assertFalse((self.prefix / manage_install.RECEIPT).exists())
         during_gap = subprocess.run(
             [str(self.launcher), "--version"],
             env=dict(self.env, PYTHON=str(alt_python_1)), text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(during_gap.returncode, 0, during_gap.stdout + during_gap.stderr)
-        self.assertIn(during_gap.stdout, {"今日运势 1.6.1\n", "今日运势 1.6.2\n"})
+        self.assertEqual(during_gap.stdout, "今日运势 1.6.2\n")
         recovered_162 = self.manage("update", manager=source_162 / "scripts/manage_install.py", env=dict(self.env, PYTHON=str(alt_python_1)))
         self.assertIn("已恢复上次未完成", recovered_162.stdout)
         self.assertIn("更新完成", recovered_162.stdout)
@@ -6960,7 +7080,6 @@ raise SystemExit(manage_install.main())
                 (win_prefix / "bin").mkdir(parents=True)
                 (win_prefix / win_state).mkdir(parents=True)
                 (win_prefix / manage_install.LOCK_NAME).write_bytes(b"")
-                shutil.copy2(win_fixture / "main.py", win_prefix / "app/main.py") if False else None
                 (win_prefix / "app/daily_fortune").mkdir(parents=True)
                 shutil.copy2(win_fixture / "main.py", win_prefix / "app/main.py")
                 for py_file in sorted((win_fixture / "daily_fortune").glob("*.py")):
@@ -6977,95 +7096,76 @@ raise SystemExit(manage_install.main())
 
                 win_tx = win_prefix / manage_install.TRANSACTION
                 orig_rename = manage_install.rename_exclusive
-                orig_replace = manage_install.replace_file
-                win_managed = {
-                    win_prefix / "app/main.py",
-                    win_prefix / win_launcher,
-                    win_prefix / win_receipt,
-                }
-                win_boundaries: list[str] = []
-                win_in_switch = False
-                win_in_handoff = False
-                win_replace_calls = 0
+                win_main = win_prefix / "app/main.py"
+                win_cmd = win_prefix / win_launcher
+                live_receipt = win_prefix / win_receipt
 
-                def assert_win_available(stage: str) -> None:
-                    self.assertTrue((win_prefix / "app/main.py").is_file(), f"missing app/main.py at {stage}")
-                    self.assertTrue((win_prefix / win_launcher).is_file(), f"missing .cmd at {stage}")
-                    self.assertTrue((win_prefix / win_receipt).is_file(), f"missing receipt.json at {stage}")
-                    win_boundaries.append(stage)
+                def check_win_update(source_root, old_version, new_version, expected_exchanges):
+                    old_cmd = win_cmd.read_bytes()
+                    new_cmd = manage_install.launcher_bytes(win_prefix)
+                    in_switch = False
+                    main_cutover = False
+                    receipt_gap = False
+                    exchanges: list[Path] = []
+                    gap_versions: list[str] = []
+                    probes = 0
 
-                def win_replace(source, target):
-                    nonlocal win_replace_calls
-                    win_replace_calls += 1
-                    if win_in_switch:
-                        assert_win_available(f"before_replace:{Path(target).name}")
-                    orig_replace(source, target)
-                    if win_in_switch:
-                        assert_win_available(f"after_replace:{Path(target).name}")
+                    def assert_win_available(stage: str) -> None:
+                        nonlocal probes
+                        self.assertTrue(win_main.is_file(), f"missing app/main.py at {stage}")
+                        expected_cmd = new_cmd if win_cmd in exchanges else old_cmd
+                        self.assertEqual(win_cmd.read_bytes(), expected_cmd, stage)
+                        self.assertEqual(live_receipt.is_file(), not receipt_gap, stage)
+                        version = win_verify([str(win_cmd), "--version"]).strip()
+                        self.assertEqual(version, new_version if main_cutover else old_version, stage)
+                        if receipt_gap:
+                            gap_versions.append(version)
+                        probes += 1
 
-                def win_rename(source, target):
-                    nonlocal win_in_switch, win_in_handoff
-                    src_p = Path(source)
-                    dst_p = Path(target)
-                    entering_handoff = win_in_switch and src_p in win_managed
-                    leaving_handoff = win_in_switch and dst_p in win_managed
-                    if win_in_switch and not win_in_handoff:
-                        assert_win_available(f"before_rename:{dst_p.name}")
-                    if entering_handoff:
-                        win_in_handoff = True
-                    orig_rename(source, target)
-                    if dst_p == win_tx:
-                        win_in_switch = True
-                    elif win_in_switch:
-                        if leaving_handoff:
-                            win_in_handoff = False
-                        if not win_in_handoff:
-                            assert_win_available(f"after_rename:{dst_p.name}")
+                    def win_exchange(source, target):
+                        nonlocal main_cutover
+                        self.assertTrue(in_switch)
+                        assert_win_available(f"before_exchange:{target.name}")
+                        manage_install._darwin_renamex_np(source, target, manage_install.RENAME_SWAP)
+                        exchanges.append(target)
+                        if target == win_main:
+                            main_cutover = True
+                        assert_win_available(f"after_exchange:{target.name}")
 
-                with patch.object(manage_install, "rename_exclusive", side_effect=win_rename), \
-                        patch.object(manage_install, "replace_file", side_effect=win_replace), \
-                        patch.dict(os.environ, {"PYTHON": str(alt_python_2)}), \
-                        redirect_stdout(io.StringIO()):
-                    manage_install.update(win_prefix)
-                self.assertEqual(win_replace_calls, 0)
-                self.assertEqual(len(win_boundaries), 12)
+                    def win_rename(source, target):
+                        nonlocal in_switch, main_cutover, receipt_gap
+                        if in_switch:
+                            assert_win_available(f"before_rename:{target.name}")
+                            self.assertNotIn(source, (win_main, win_cmd))
+                        orig_rename(source, target)
+                        if target == win_tx:
+                            in_switch = True
+                        elif in_switch:
+                            if source.parent == win_main.parent / "releases" and target.is_relative_to(win_tx):
+                                main_cutover = True
+                            if source == live_receipt:
+                                receipt_gap = True
+                            elif target == live_receipt:
+                                receipt_gap = False
+                            assert_win_available(f"after_rename:{target.name}")
 
-                win2_handoffs: set[Path] = set()
-                win2_gap_versions: list[str] = []
-                win2_in_switch = False
-                win2_replace_calls = 0
+                    with (
+                        patch.object(manage_install, "__file__", str(source_root / "scripts/manage_install.py")),
+                        patch.object(manage_install, "_supports_rename_swap", return_value=False),
+                        patch.object(manage_install, "_exchange_data", side_effect=win_exchange),
+                        patch.object(manage_install, "rename_exclusive", side_effect=win_rename),
+                        patch.object(manage_install, "replace_file", side_effect=AssertionError("replace_file")),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        manage_install.update(win_prefix)
+                    self.assertEqual(exchanges, expected_exchanges)
+                    self.assertEqual(gap_versions, [new_version, new_version])
+                    self.assertFalse(receipt_gap)
+                    self.assertEqual(probes, 10 + 4 * len(expected_exchanges))
 
-                def win2_replace(source, target):
-                    nonlocal win2_replace_calls
-                    win2_replace_calls += 1
-                    orig_replace(source, target)
-
-                def win2_rename(source, target):
-                    nonlocal win2_in_switch
-                    src_p = Path(source)
-                    dst_p = Path(target)
-                    if win2_in_switch and src_p in win_managed:
-                        win2_handoffs.add(src_p)
-                    orig_rename(source, target)
-                    if dst_p == win_tx:
-                        win2_in_switch = True
-                    elif win2_in_switch and src_p == win_prefix / win_receipt:
-                        win2_gap_versions.append(
-                            win_verify([str(win_prefix / win_launcher), "--version"]).strip()
-                        )
-
-                with patch.object(manage_install, "__file__", str(source_162 / "scripts/manage_install.py")), \
-                        patch.object(manage_install, "_supports_rename_swap", return_value=False), \
-                        patch.object(manage_install, "rename_exclusive", side_effect=win2_rename), \
-                        patch.object(manage_install, "replace_file", side_effect=win2_replace), \
-                        patch.dict(os.environ, {"PYTHON": str(alt_python_2)}), \
-                        redirect_stdout(io.StringIO()):
-                    manage_install.update(win_prefix)
-                self.assertEqual(win2_replace_calls, 0)
-                self.assertEqual(win2_handoffs, {win_prefix / win_receipt})
-                self.assertEqual(win2_gap_versions, ["今日运势 1.6.2"])
-                self.assertNotIn(win_prefix / "app/main.py", win2_handoffs)
-                self.assertNotIn(win_prefix / win_launcher, win2_handoffs)
+                with patch.dict(os.environ, {"PYTHON": str(alt_python_2)}):
+                    check_win_update(ROOT, "今日运势 1.6.0", expected_v1, [win_cmd, win_main])
+                    check_win_update(source_162, expected_v1, "今日运势 1.6.2", [])
                 with redirect_stdout(io.StringIO()):
                     manage_install.uninstall(win_prefix)
 
@@ -7318,10 +7418,12 @@ runpy.run_path(script_path, run_name="__main__")
         self.assertEqual(out_full, expected_rb_v1_full)
         self.manage("uninstall", env=shim_env)
 
-        # 3. Historical 1.5.0 -> 1.6.1 migration fails closed if paused past Step 4 retirement,
-        #    and returns pure 1.5.0 if resumed before Step 4 retires app/daily_fortune.
-        self.prefix = self.root / "in-flight-150-fail-closed"
+        # 3. A 1.5.0 process can still import its original render modules during
+        # migration and after a further versioned update has completed.
+        self.prefix = self.root / "in-flight-150-after-update"
         self.install_previous_release()
+        old_render = self.base / "app/daily_fortune/render.py"
+        old_render_stat = old_render.stat()
         hist_env = dict(shim_env, DAILY_FORTUNE_HOME=str(self.base / "state"))
         golden_150_full = subprocess.check_output(
             [str(self.launcher), "--full", "--date", "2026-11-08", "--plain"],
@@ -7337,11 +7439,18 @@ runpy.run_path(script_path, run_name="__main__")
         try:
             st_a = wait_for_pause(paused_hist_a)
             self.assertEqual(st_a["version"], "1.5.0")
+            self.assertTrue(st_a["engine_loaded"])
+            self.assertFalse(st_a["render_loaded"])
             self.manage("update", env=shim_env)
+            self.assertEqual(self.run_installed("--version"), golden_v1_ver)
+            self.manage("update", manager=v2_manager, env=shim_env)
+            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.2")
+            self.assertTrue(os.path.samestat(old_render_stat, old_render.stat()))
             resume_hist_a.write_text("go", encoding="utf-8")
             out_a, err_a = proc_hist_a.communicate(timeout=15)
-            self.assertNotEqual(proc_hist_a.returncode, 0)
-            self.assertEqual(out_a, "")
+            self.assertEqual(proc_hist_a.returncode, 0, err_a)
+            self.assertEqual(out_a, golden_150_full)
+            self.assertEqual(err_a, "")
             self.assertNotEqual(golden_150_full, expected_rb_v1_full)
         finally:
             if not resume_hist_a.exists():
@@ -7350,6 +7459,7 @@ runpy.run_path(script_path, run_name="__main__")
                 proc_hist_a.kill()
             proc_hist_a.communicate()
         self.manage("uninstall", env=shim_env)
+        self.assertFalse(old_render.exists())
 
         self.prefix = self.root / "in-flight-150-before-step4"
         self.install_previous_release()
@@ -7368,9 +7478,13 @@ runpy.run_path(script_path, run_name="__main__")
         orig_rename = manage_install.rename_exclusive
         resolved_b = manage_install.prefix_path(self.prefix)
         legacy_pkg = resolved_b / manage_install.APP / "daily_fortune"
+        pending = resolved_b / manage_install.BASE / manage_install.TRANSACTION
 
         def flush_hist_before_step4(source, target):
-            if Path(source) == legacy_pkg:
+            self.assertNotEqual(Path(source), legacy_pkg)
+            if Path(target) == pending / "app/daily_fortune":
+                self.assertEqual(Path(source), pending / "new/app/daily_fortune")
+                self.assertTrue(legacy_pkg.is_dir())
                 resume_hist_b.write_text("go", encoding="utf-8")
                 out_b, err_b = proc_hist_b.communicate(timeout=15)
                 self.assertEqual(proc_hist_b.returncode, 0, err_b)
@@ -7384,6 +7498,7 @@ runpy.run_path(script_path, run_name="__main__")
                     patch.object(manage_install, "rename_exclusive", side_effect=flush_hist_before_step4), \
                     redirect_stdout(io.StringIO()):
                 manage_install.update(resolved_b)
+            self.assertTrue(resume_hist_b.exists())
         finally:
             if not resume_hist_b.exists():
                 resume_hist_b.write_text("go", encoding="utf-8")
@@ -7422,6 +7537,7 @@ orig_rename = manage_install.rename_exclusive
 if {mode == "enotsup"!r}:
     def unsupported_swap(source, target):
         raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+    manage_install._exchange_data = manage_install.rename_swap
     manage_install.rename_swap = unsupported_swap
 
 def append_and_sync(path: Path, suffix: bytes) -> None:
@@ -7455,7 +7571,7 @@ raise SystemExit(manage_install.main())
                 self.assertFalse((self.base / "app/releases").exists())
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
-        # 2. ENOTSUP in-place write immediately before exclusive handoff is caught and restored.
+        # 2. An in-place write immediately before fallback exchange is caught and restored.
         self.prefix = self.root / "concurrent-inplace-enotsup"
         self.install_previous_release()
         main_path = self.base / "app/main.py"
@@ -7469,23 +7585,26 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
+orig_swap = manage_install.rename_swap
+edited = False
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def wrapped_rename(source, target):
-    if Path(source) == main_file:
+def wrapped_exchange(source, target):
+    global edited
+    if Path(target) == main_file and not edited:
+        edited = True
         fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
         try:
             os.write(fd, {inplace_note!r})
             os.fsync(fd)
         finally:
             os.close(fd)
-    orig_rename(source, target)
+    orig_swap(source, target)
 
 manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = wrapped_rename
+manage_install._exchange_data = wrapped_exchange
 raise SystemExit(manage_install.main())
 """
         inplace_res = subprocess.run(
@@ -7585,70 +7704,56 @@ from scripts import manage_install
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 launcher = prefix / manage_install.LAUNCHER
 app_main = prefix / manage_install.APP / "main.py"
-receipt_file = prefix / manage_install.RECEIPT
 tx_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
-managed_slots = {{launcher, app_main, receipt_file}}
 orig_swap = manage_install.rename_swap
-orig_replace = manage_install.replace_file
 orig_rename = manage_install.rename_exclusive
 in_switch = False
-in_slot_handoff = False
 probes = 0
-replace_calls = 0
+exchanged = []
 
-if {mode == "enotsup"!r}:
-    def unsupported_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-    manage_install.rename_swap = unsupported_swap
-    orig_swap = unsupported_swap
+def unsupported_swap(source, target):
+    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
 def check_cli(stage: str) -> None:
     global probes
     proc = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"incompatible runtime at {{stage}}: {{proc.stderr}}"
+    expected = "今日运势 1.6.1" if app_main in exchanged else "今日运势 1.5.0"
+    assert proc.stdout.strip() == expected, f"wrong version at {{stage}}: {{proc.stdout}}"
     probes += 1
 
 def wrapped_swap(source, target):
     if in_switch:
-        check_cli(f"before_swap:{{Path(target).name}}")
+        check_cli(f"before_swap:{{target.name}}")
     orig_swap(source, target)
     if in_switch:
-        check_cli(f"after_swap:{{Path(target).name}}")
+        if target in (launcher, app_main):
+            exchanged.append(target)
+        check_cli(f"after_swap:{{target.name}}")
 
-def wrapped_replace(source, target):
-    global replace_calls
-    replace_calls += 1
-    if in_switch:
-        check_cli(f"before_replace:{{Path(target).name}}")
-    orig_replace(source, target)
-    if in_switch:
-        check_cli(f"after_replace:{{Path(target).name}}")
+def unexpected_replace(source, target):
+    raise AssertionError(f"unexpected replace_file: {{source}} -> {{target}}")
 
 def wrapped_rename(source, target):
-    global in_switch, in_slot_handoff
-    src_p = Path(source)
-    dst_p = Path(target)
-    entering_handoff = in_switch and src_p in managed_slots
-    leaving_handoff = in_switch and dst_p in managed_slots
-    if in_switch and not in_slot_handoff:
-        check_cli(f"before_rename:{{dst_p.name}}")
-    if entering_handoff:
-        in_slot_handoff = True
+    global in_switch
+    if in_switch:
+        check_cli(f"before_rename:{{target.name}}")
+        assert source not in (launcher, app_main), source
     orig_rename(source, target)
-    if dst_p == tx_dir:
+    if target == tx_dir:
         in_switch = True
     elif in_switch:
-        if leaving_handoff:
-            in_slot_handoff = False
-        if not in_slot_handoff:
-            check_cli(f"after_rename:{{dst_p.name}}")
+        check_cli(f"after_rename:{{target.name}}")
 
-manage_install.rename_swap = wrapped_swap
-manage_install.replace_file = wrapped_replace
+if {mode == "enotsup"!r}:
+    manage_install.rename_swap = unsupported_swap
+    manage_install._exchange_data = wrapped_swap
+else:
+    manage_install.rename_swap = wrapped_swap
+manage_install.replace_file = unexpected_replace
 manage_install.rename_exclusive = wrapped_rename
 rc = manage_install.main()
-if {mode == "enotsup"!r}:
-    assert replace_calls == 0, f"unexpected replace_file calls: {{replace_calls}}"
+assert exchanged == [launcher, app_main], exchanged
 print(f"PROBES={{probes}}")
 raise SystemExit(rc)
 """
@@ -7657,7 +7762,7 @@ raise SystemExit(rc)
                     cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=60,
                 )
                 self.assertEqual(fwd.returncode, 0, fwd.stdout + fwd.stderr)
-                self.assertRegex(fwd.stdout, r"PROBES=(?:15|18)\b")
+                self.assertRegex(fwd.stdout, r"PROBES=18\b")
                 self.assertIn("今日运势 1.6.1", self.run_installed("--version"))
                 self.manage("uninstall")
 
@@ -7682,11 +7787,8 @@ orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def unsupported_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-    manage_install.rename_swap = unsupported_swap
-    orig_swap = unsupported_swap
+def unsupported_swap(source, target):
+    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
 def w_replace(source, target):
     orig_replace(source, target)
@@ -7704,7 +7806,11 @@ def w_rename(source, target):
         os._exit(73)
 
 manage_install.replace_file = w_replace
-manage_install.rename_swap = w_swap
+if {mode == "enotsup"!r}:
+    manage_install.rename_swap = unsupported_swap
+    manage_install._exchange_data = w_swap
+else:
+    manage_install.rename_swap = w_swap
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """
@@ -7713,7 +7819,9 @@ raise SystemExit(manage_install.main())
                     cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
                 )
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
                 rb_probe = """
+import errno
 import subprocess
 import sys
 from pathlib import Path
@@ -7764,21 +7872,30 @@ def w_rename(s, t):
     if in_rec:
         check_cli(f"after_rename:{Path(t).name}")
 
+def unsupported_swap(source, target):
+    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+
 manage_install._execute_recovery_ops = wrapped_exec
-manage_install.rename_swap = w_swap
+if sys.argv.pop(1) == "enotsup":
+    manage_install.rename_swap = unsupported_swap
+    manage_install._exchange_data = w_swap
+else:
+    manage_install.rename_swap = w_swap
 manage_install.replace_file = w_replace
 manage_install.rename_exclusive = w_rename
 rc = manage_install.main()
 targets = [name for _, name in order]
 assert targets.index("main.py") < targets.index(launcher.name), targets
+print("ROLLBACK_ORDER_OK")
 raise SystemExit(rc)
 """
                 resumed = subprocess.run(
-                    [sys.executable, "-B", "-c", rb_probe, "install", "--prefix", str(self.prefix)],
+                    [sys.executable, "-B", "-c", rb_probe, mode, "install", "--prefix", str(self.prefix)],
                     cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
                 )
                 self.assertEqual(resumed.returncode, 1, resumed.stdout + resumed.stderr)
                 self.assertIn("已恢复上次未完成", resumed.stdout)
+                self.assertIn("ROLLBACK_ORDER_OK", resumed.stdout, resumed.stdout + resumed.stderr)
                 self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
                 self.manage("uninstall")
 
@@ -7862,6 +7979,7 @@ orig_link = os.link
 if {use_enotsup!r}:
     def unsupported_swap(source, target):
         raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+    manage_install._exchange_data = orig_swap
     manage_install.rename_swap = unsupported_swap
     orig_swap = unsupported_swap
 
@@ -8386,15 +8504,15 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 watch_file = prefix / ({manage_install.APP.as_posix()!r} + "/main.py" if {target_kind == "main"!r} else {manage_install.LAUNCHER.as_posix()!r})
-orig_rename = manage_install.rename_exclusive
+orig_swap = manage_install.rename_swap
 fired = False
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
+def w_exchange(source, target):
     global fired
-    if not fired and Path(source) == watch_file:
+    if not fired and Path(target) == watch_file:
         fired = True
         tmp = watch_file.with_name(watch_file.name + ".tmp-edit")
         payload = watch_file.read_bytes() + {note!r}
@@ -8405,10 +8523,10 @@ def w_rename(source, target):
         finally:
             os.close(fd)
         os.replace(tmp, watch_file)
-    orig_rename(source, target)
+    orig_swap(source, target)
 
 manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
+manage_install._exchange_data = w_exchange
 raise SystemExit(manage_install.main())
 """
                 res = subprocess.run(
@@ -8422,14 +8540,16 @@ raise SystemExit(manage_install.main())
                 self.assertFalse((self.base / manage_install.TRANSACTION).exists())
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
-        # 2. Atomic rename-save during the handoff gap hits FileExistsError: keeps BOTH edits and reports both paths.
-        self.prefix = self.root / "atomic-save-handoff-gap"
+        # 2. A held descriptor and an atomic save edit opposite sides of one exchange.
+        self.prefix = self.root / "atomic-save-both"
         self.install_previous_release()
         self.run_installed("--plain")
         state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
         main_path = self.base / "app/main.py"
-        gap_note = b"\n# atomic edit in handoff gap\n"
-        gap_driver = f"""
+        old_main = main_path.read_bytes()
+        old_note = b"\n# late edit on displaced main\n"
+        live_note = b"\n# atomic edit on live main\n"
+        dual_driver = f"""
 import errno
 import os
 import sys
@@ -8438,48 +8558,46 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
-created_gap_file = False
+orig_swap = manage_install.rename_swap
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
-    global created_gap_file
-    if not created_gap_file and Path(target) == main_file:
-        created_gap_file = True
-        tmp = main_file.with_name(main_file.name + ".tmp-gap")
-        payload = (prefix / manage_install.BASE / manage_install.TRANSACTION / "app/main.py").read_bytes() + {gap_note!r}
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-        try:
-            os.write(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, main_file)
-    orig_rename(source, target)
+def w_exchange(source, target):
+    if Path(target) != main_file:
+        return orig_swap(source, target)
+    fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
+    try:
+        orig_swap(source, target)
+        os.write(fd, {old_note!r})
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    tmp = main_file.with_name(main_file.name + ".tmp-edit")
+    tmp.write_bytes(main_file.read_bytes() + {live_note!r})
+    os.replace(tmp, main_file)
 
 manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
+manage_install._exchange_data = w_exchange
 raise SystemExit(manage_install.main())
 """
-        gap_res = subprocess.run(
-            [sys.executable, "-B", "-c", gap_driver, "update", "--prefix", str(self.prefix)],
+        dual_res = subprocess.run(
+            [sys.executable, "-B", "-c", dual_driver, "update", "--prefix", str(self.prefix)],
             cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
         )
-        self.assertEqual(gap_res.returncode, 1, gap_res.stdout + gap_res.stderr)
-        self.assertIn("app/main.py", gap_res.stderr)
-        self.assertTrue(main_path.read_bytes().endswith(gap_note))
+        self.assertEqual(dual_res.returncode, 1, dual_res.stdout + dual_res.stderr)
+        self.assertIn("app/main.py", dual_res.stderr)
+        self.assertEqual(main_path.read_bytes(), manage_install._trampoline_bytes() + live_note)
         preserved_dirs = list(self.base.parent.glob(f"{manage_install.PRESERVED_PREFIX}*"))
         self.assertEqual(len(preserved_dirs), 1)
         archived_old = preserved_dirs[0] / ".preserved-concurrent-edit/app/main.py"
-        self.assertTrue(archived_old.is_file())
-        self.assertIn(str(preserved_dirs[0]), gap_res.stderr)
+        self.assertEqual(archived_old.read_bytes(), old_main + old_note)
+        self.assertIn(str(preserved_dirs[0]), dual_res.stderr)
         self.assertEqual(list(self.base.parent.glob(f"{manage_install.BACKUP_PREFIX}*")), [])
         self.assertFalse((self.base / manage_install.TRANSACTION).exists())
         self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
-        # 3. Copy-only filesystem (both rename_swap and os.link raise ENOTSUP) + in-place write.
+        # 3. Atomic fallback without hard links + in-place write.
         for target_kind, use_exdev in (("main", False), ("launcher", True)):
             with self.subTest(copyonly=target_kind, exdev=use_exdev):
                 self.prefix = self.root / f"copyonly-inplace-{target_kind}"
@@ -8500,6 +8618,7 @@ bin_dir = (prefix / "bin").resolve()
 share_dir = (prefix / "share").resolve()
 watch_file = prefix / ({manage_install.APP.as_posix()!r} + "/main.py" if {target_kind == "main"!r} else {manage_install.LAUNCHER.as_posix()!r})
 orig_rename = manage_install.rename_exclusive
+orig_swap = manage_install.rename_swap
 fired = False
 
 def unsupported_swap(source, target):
@@ -8508,13 +8627,20 @@ def unsupported_swap(source, target):
 def unsupported_link(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
-    global fired
+def check_volume(source, target):
     src_p = Path(source).resolve()
     dst_p = Path(target).resolve()
     if {use_exdev!r} and ((src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir))):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    if not fired and Path(source) == watch_file:
+
+def w_rename(source, target):
+    check_volume(source, target)
+    orig_rename(source, target)
+
+def w_exchange(source, target):
+    global fired
+    check_volume(source, target)
+    if not fired and Path(target) == watch_file:
         fired = True
         fd = os.open(watch_file, os.O_WRONLY | os.O_APPEND)
         try:
@@ -8522,9 +8648,10 @@ def w_rename(source, target):
             os.fsync(fd)
         finally:
             os.close(fd)
-    orig_rename(source, target)
+    orig_swap(source, target)
 
 manage_install.rename_swap = unsupported_swap
+manage_install._exchange_data = w_exchange
 os.link = unsupported_link
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
@@ -8540,7 +8667,7 @@ raise SystemExit(manage_install.main())
                 self.assertFalse((self.base / manage_install.TRANSACTION).exists())
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
-        # 4. Already-open fd writes to captured object between verification and exclusive publish.
+        # 4. A descriptor opened before the exchange writes before the displaced file is verified.
         self.prefix = self.root / "open-fd-capture-write"
         self.install_previous_release()
         self.run_installed("--plain")
@@ -8555,28 +8682,27 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
-held_fd = None
+orig_swap = manage_install.rename_swap
+fired = False
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
-    global held_fd
-    if Path(source) == main_file and held_fd is None:
-        held_fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
-    elif Path(target) == main_file and held_fd is not None:
-        fd = held_fd
-        held_fd = None
-        try:
-            os.write(fd, {openfd_note!r})
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    orig_rename(source, target)
+def w_exchange(source, target):
+    global fired
+    if fired or Path(target) != main_file:
+        return orig_swap(source, target)
+    fired = True
+    fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
+    try:
+        orig_swap(source, target)
+        os.write(fd, {openfd_note!r})
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
+manage_install._exchange_data = w_exchange
 raise SystemExit(manage_install.main())
 """
         openfd_res = subprocess.run(
@@ -8588,7 +8714,7 @@ raise SystemExit(manage_install.main())
         self.assertTrue(main_path.read_bytes().endswith(openfd_note))
         self.assertEqual(list(self.base.parent.glob(f"{manage_install.BACKUP_PREFIX}*")), [])
 
-        # 5. SIGKILL right after handing off an externally modified main.py recovers the edit on retry.
+        # 5. Interruption just after the exchange keeps the new dispatcher callable and the old edit recoverable.
         self.prefix = self.root / "crash-after-modified-handoff"
         self.install_previous_release()
         main_path = self.base / "app/main.py"
@@ -8602,25 +8728,25 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
+orig_swap = manage_install.rename_swap
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
-    if Path(source) == main_file:
+def w_exchange(source, target):
+    if Path(target) == main_file:
         fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
         try:
             os.write(fd, {handoff_note!r})
             os.fsync(fd)
         finally:
             os.close(fd)
-        orig_rename(source, target)
+        orig_swap(source, target)
         os._exit(73)
-    orig_rename(source, target)
+    orig_swap(source, target)
 
 manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
+manage_install._exchange_data = w_exchange
 raise SystemExit(manage_install.main())
 """
         crashed = subprocess.run(
@@ -8628,11 +8754,26 @@ raise SystemExit(manage_install.main())
             cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+        self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
         retried = self.manage("update", success=False)
         self.assertIn("外部修改", retried.stderr)
         self.assertTrue(main_path.read_bytes().endswith(handoff_note))
         self.assertFalse((self.base / manage_install.TRANSACTION).exists())
         self.assertFalse((self.base / "app/releases").exists())
+
+    @staticmethod
+    def _swap_probe(mode: str) -> str:
+        """Drive both Darwin exchange paths with the same APFS swap and cross-volume failures."""
+        if mode == "swap":
+            return "manage_install.rename_swap = w_swap"
+        assert mode == "enotsup"
+        return """
+def unsupported_swap(source, target):
+    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+
+manage_install.rename_swap = unsupported_swap
+manage_install._exchange_data = w_swap
+"""
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 跨卷备份与扩展属性")
     def test_cross_volume_backup_xattr_eio_aborts_and_preserves_original(self):
@@ -8755,16 +8896,22 @@ orig_cdll = ctypes.CDLL
 target_attr = {attr_name!r}
 inject_op = {op_kind!r}
 
-if {mode == "enotsup"!r}:
-    def unsupported_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-    manage_install.rename_swap = unsupported_swap
+orig_swap = manage_install.rename_swap
 
-def w_rename(source, target):
+def check_volume(source, target):
     src_p = Path(source).resolve()
     dst_p = Path(target).resolve()
     if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+
+def w_swap(source, target):
+    check_volume(source, target)
+    orig_swap(source, target)
+
+{self._swap_probe(mode)}
+
+def w_rename(source, target):
+    check_volume(source, target)
     orig_rename(source, target)
 
 class WrappedLibC:
@@ -8800,6 +8947,8 @@ class WrappedLibC:
             def __call__(self_fn, path_b, name_b, value_p, size, pos, options):
                 if (
                     inject_op == "getxattr"
+                    # Fail the EXDEV backup copy, after the pre-exchange metadata copy.
+                    and pending_launcher.is_file()
                     and bytes(name_b) == target_attr
                     and Path(os.fsdecode(path_b)).resolve().parent == bin_dir
                 ):
@@ -8872,16 +9021,22 @@ bin_dir = (prefix / "bin").resolve()
 share_dir = (prefix / "share").resolve()
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def unsupported_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-    manage_install.rename_swap = unsupported_swap
+orig_swap = manage_install.rename_swap
 
-def w_rename(source, target):
+def check_volume(source, target):
     src_p = Path(source).resolve()
     dst_p = Path(target).resolve()
     if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+
+def w_swap(source, target):
+    check_volume(source, target)
+    orig_swap(source, target)
+
+{self._swap_probe(mode)}
+
+def w_rename(source, target):
+    check_volume(source, target)
     orig_rename(source, target)
     if Path(target).name.startswith(manage_install.BACKUP_PREFIX):
         os._exit(74)
@@ -8974,6 +9129,7 @@ orig_preflight = manage_install._preflight_recovery_ops
 if {mode == "enotsup"!r}:
     def unsupported_swap(source, target):
         raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+    manage_install._exchange_data = manage_install.rename_swap
     manage_install.rename_swap = unsupported_swap
 
 def wrapped_preflight(*args, **kwargs):
@@ -9037,6 +9193,7 @@ failed_once = False
 if {mode == "enotsup"!r}:
     def unsupported_swap(source, target):
         raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+    manage_install._exchange_data = manage_install.rename_swap
     manage_install.rename_swap = unsupported_swap
 
 def w_rename(source, target):
@@ -9078,6 +9235,7 @@ raise SystemExit(manage_install.main())
             with self.subTest(enotsup_exdev_launcher_recovery=True, edit_during_exdev=edit_during_exdev):
                 self.prefix = self.root / f"rec-enotsup-exdev-launcher-{edit_during_exdev}"
                 self.install_previous_release()
+                old_launcher_bytes = self.launcher.read_bytes()
                 self.run_installed("--plain")
                 state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
                 crashed = subprocess.run(
@@ -9110,6 +9268,7 @@ raise SystemExit(manage_install.main())
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
                 new_launcher_bytes = self.launcher.read_bytes()
                 note = b"\n# edit during enotsup+exdev launcher recovery\n"
+                rollback_note = b"\n# edit on restored copy before reverse exchange\n"
                 rec_driver = f"""
 import errno
 import os
@@ -9122,32 +9281,44 @@ bin_dir = (prefix / "bin").resolve()
 share_dir = (prefix / "share").resolve()
 live_launcher = (prefix / manage_install.LAUNCHER).resolve()
 orig_rename = manage_install.rename_exclusive
-held_fd = None
+orig_swap = manage_install.rename_swap
 publish_count = 0
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
 
-def w_rename(source, target):
-    global held_fd, publish_count
+def check_volume(source, target):
     src_p = Path(source).resolve()
     dst_p = Path(target).resolve()
     if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    if {edit_during_exdev!r} and src_p == live_launcher and held_fd is None:
-        held_fd = os.open(live_launcher, os.O_WRONLY | os.O_APPEND)
+
+def w_rename(source, target):
+    check_volume(source, target)
     orig_rename(source, target)
-    if {edit_during_exdev!r} and dst_p == live_launcher and held_fd is not None:
-        publish_count += 1
-        fd = held_fd
-        held_fd = None
+
+def w_exchange(source, target):
+    global publish_count
+    check_volume(source, target)
+    if not {edit_during_exdev!r} or Path(target).resolve() != live_launcher:
+        return orig_swap(source, target)
+    publish_count += 1
+    if publish_count == 1:
+        fd = os.open(live_launcher, os.O_WRONLY | os.O_APPEND)
         try:
+            orig_swap(source, target)
             os.write(fd, {note!r})
             os.fsync(fd)
         finally:
             os.close(fd)
+    else:
+        assert publish_count == 2
+        with live_launcher.open("ab") as stream:
+            stream.write({rollback_note!r})
+        orig_swap(source, target)
 
 manage_install.rename_swap = unsupported_swap
+manage_install._exchange_data = w_exchange
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """
@@ -9178,7 +9349,7 @@ raise SystemExit(manage_install.main())
                         )
                     )
                     self.assertTrue(bin_preserved_launcher.is_file())
-                    self.assertTrue(bin_preserved_launcher.read_bytes().endswith(note))
+                    self.assertEqual(bin_preserved_launcher.read_bytes(), old_launcher_bytes + rollback_note)
                     self.assertIn(str(bin_preserved_launcher), res.stderr)
                     self.assertEqual(list(self.base.parent.glob(f"{manage_install.BACKUP_PREFIX}*")), [])
 
@@ -9372,25 +9543,19 @@ def edit_saved():
         os.close(fd)
     assert saved_launcher.read_bytes() == payload
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        src_p = Path(source).resolve()
-        dst_p = Path(target).resolve()
-        if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-            if {timing == "before_copy"!r} and src_p == saved_launcher:
-                edit_saved()
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    src_p = Path(source).resolve()
+    dst_p = Path(target).resolve()
+    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
+        if {timing == "before_copy"!r} and src_p == saved_launcher:
+            edit_saved()
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     src_p = Path(source).resolve()
     dst_p = Path(target).resolve()
     if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-        if {timing == "before_copy"!r} and {mode == "enotsup"!r} and src_p == saved_launcher:
-            edit_saved()
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
@@ -9399,7 +9564,7 @@ def w_copy(source, target, raw):
     if {timing == "after_copy"!r} and Path(source).resolve() == saved_launcher:
         edit_saved()
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 manage_install._write_copy_with_metadata = w_copy
 raise SystemExit(manage_install.main())
@@ -9425,6 +9590,45 @@ raise SystemExit(manage_install.main())
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他恢复")
     def test_open_fd_edit_after_publish_and_crash_recovers_across_all_actions(self):
+        def crash_after_exchange(note: bytes) -> None:
+            driver = f"""
+import errno
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+main_file = prefix / manage_install.APP / "main.py"
+orig_swap = manage_install.rename_swap
+
+def unsupported_swap(source, target):
+    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
+
+def w_exchange(source, target):
+    if Path(target) != main_file:
+        return orig_swap(source, target)
+    fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
+    try:
+        orig_swap(source, target)
+        os.write(fd, {note!r})
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os._exit(73)
+
+manage_install.rename_swap = unsupported_swap
+manage_install._exchange_data = w_exchange
+os.link = unsupported_swap
+raise SystemExit(manage_install.main())
+"""
+            crashed = subprocess.run(
+                [sys.executable, "-B", "-c", driver, "update", "--prefix", str(self.prefix)],
+                cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+
         note = b"\n# open fd note after publish before crash\n"
         for action in ("install", "update", "uninstall"):
             with self.subTest(action=action):
@@ -9434,49 +9638,7 @@ raise SystemExit(manage_install.main())
                 state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
                 main_path = self.base / "app/main.py"
                 orig_old_main = main_path.read_bytes()
-                driver = f"""
-import errno
-import os
-import sys
-from pathlib import Path
-from scripts import manage_install
-
-prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
-main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
-held_fd = None
-
-def unsupported_swap(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def unsupported_link(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def w_rename(source, target):
-    global held_fd
-    if Path(source) == main_file and held_fd is None:
-        held_fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
-    orig_rename(source, target)
-    if Path(target) == main_file and held_fd is not None:
-        fd = held_fd
-        held_fd = None
-        try:
-            os.write(fd, {note!r})
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os._exit(73)
-
-manage_install.rename_swap = unsupported_swap
-os.link = unsupported_link
-manage_install.rename_exclusive = w_rename
-raise SystemExit(manage_install.main())
-"""
-                crashed = subprocess.run(
-                    [sys.executable, "-B", "-c", driver, "update", "--prefix", str(self.prefix)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
-                )
-                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                crash_after_exchange(note)
                 retried = self.manage(action, success=False)
                 self.assertEqual(retried.returncode, 1, retried.stdout + retried.stderr)
                 self.assertIn("app/main.py", retried.stderr)
@@ -9508,49 +9670,7 @@ raise SystemExit(manage_install.main())
                 state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
                 main_path = self.base / "app/main.py"
                 orig_old_main = main_path.read_bytes()
-                driver = f"""
-import errno
-import os
-import sys
-from pathlib import Path
-from scripts import manage_install
-
-prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
-main_file = prefix / manage_install.APP / "main.py"
-orig_rename = manage_install.rename_exclusive
-held_fd = None
-
-def unsupported_swap(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def unsupported_link(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def w_rename(source, target):
-    global held_fd
-    if Path(source) == main_file and held_fd is None:
-        held_fd = os.open(main_file, os.O_WRONLY | os.O_APPEND)
-    orig_rename(source, target)
-    if Path(target) == main_file and held_fd is not None:
-        fd = held_fd
-        held_fd = None
-        try:
-            os.write(fd, {note_a!r})
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os._exit(73)
-
-manage_install.rename_swap = unsupported_swap
-os.link = unsupported_link
-manage_install.rename_exclusive = w_rename
-raise SystemExit(manage_install.main())
-"""
-                crashed = subprocess.run(
-                    [sys.executable, "-B", "-c", driver, "update", "--prefix", str(self.prefix)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
-                )
-                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                crash_after_exchange(note_a)
                 orig_new_main = main_path.read_bytes()
                 main_path.write_bytes(orig_new_main + note_b)
 
@@ -9645,14 +9765,10 @@ def crosses(source, target):
         src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)
     )
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
@@ -9666,7 +9782,7 @@ def w_unlink(self_path, missing_ok=False):
         raise PermissionError(errno.EACCES, "Operation not permitted", str(self_path))
     return orig_unlink(self_path, missing_ok=missing_ok)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 Path.unlink = w_unlink
 raise SystemExit(manage_install.main())
@@ -9919,16 +10035,12 @@ orig_copy_meta = manage_install._write_copy_with_metadata
 orig_archive = manage_install._archive_launcher_on_volume
 orig_cleanup_staged = manage_install._cleanup_staged_launcher
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        src_p = Path(source).resolve()
-        dst_p = Path(target).resolve()
-        if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    src_p = Path(source).resolve()
+    dst_p = Path(target).resolve()
+    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     src_p = Path(source).resolve()
@@ -9959,7 +10071,7 @@ def w_cleanup_staged(p_prefix, journal, *, record_retry=False, archive_old_on_co
         archive_old_on_commit=archive_old_on_commit,
     )
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 manage_install._write_copy_with_metadata = w_copy_meta
 manage_install._archive_launcher_on_volume = w_archive
@@ -10055,16 +10167,12 @@ def apply_saved_edit(check_path: Path) -> None:
     os.fsync(held_fd)
     assert check_path.read_bytes() == edited_saved
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        src_p = Path(source).resolve()
-        dst_p = Path(target).resolve()
-        if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    src_p = Path(source).resolve()
+    dst_p = Path(target).resolve()
+    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     src_p = Path(source).resolve()
@@ -10091,7 +10199,7 @@ def w_preserve(p_prefix, pending, source, expected_hash, rel_under_pending, *, e
         external_preserved=external_preserved,
     )
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 manage_install._preserve_cross_volume_source = w_preserve
 try:
@@ -10218,11 +10326,52 @@ raise SystemExit(manage_install.main())
                 self.assertEqual([p.name for p in (self.prefix / "bin").iterdir()], [user_saved.name])
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
-        # Scenario B (#33): Second interruption during ENOTSUP + EXDEV recovery right after evicting
-        # live_launcher -> staged_slot and before staging the cross-volume old copy.
-        for action in ("install", "update", "uninstall"):
-            with self.subTest(interrupted_after_evict_exdev=True, action=action):
-                self.prefix = self.root / f"missing-live-exdev-evict-{action}"
+        # Scenario B (#33): recover both old interrupted two-rename journals and
+        # an interrupted atomic fallback that never vacates the public launcher.
+        def recover_cross_volume(action: str, *, stop_after_exchange: bool = False):
+            driver = f"""
+import errno
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
+bin_dir = (prefix / "bin").resolve()
+share_dir = (prefix / "share").resolve()
+live_launcher = (prefix / manage_install.LAUNCHER).resolve()
+orig_rename = manage_install.rename_exclusive
+orig_swap = manage_install.rename_swap
+
+def check_volume(source, target):
+    src_p = Path(source).resolve()
+    dst_p = Path(target).resolve()
+    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+
+def w_rename(source, target):
+    check_volume(source, target)
+    orig_rename(source, target)
+
+def w_swap(source, target):
+    check_volume(source, target)
+    orig_swap(source, target)
+    if {stop_after_exchange!r} and Path(target).resolve() == live_launcher:
+        os._exit(74)
+
+{self._swap_probe("enotsup")}
+manage_install.rename_exclusive = w_rename
+raise SystemExit(manage_install.main())
+"""
+            return subprocess.run(
+                [sys.executable, "-B", "-c", driver, action, "--prefix", str(self.prefix)],
+                cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
+            )
+
+        cases = [(legacy, action) for legacy in (True, False) for action in ("install", "update", "uninstall")]
+        for legacy, action in cases:
+            with self.subTest(legacy_eviction=legacy, action=action):
+                self.prefix = self.root / f"interrupted-exdev-restore-{legacy}-{action}"
                 self.install_previous_release()
                 self.run_installed("--plain")
                 state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
@@ -10255,71 +10404,20 @@ raise SystemExit(manage_install.main())
                 )
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
 
-                evict_crash_driver = """
-import errno
-import os
-import sys
-from pathlib import Path
-from scripts import manage_install
+                if legacy:
+                    # Recreate the on-disk state left by old installers after live -> staged_slot.
+                    pending = self.base / manage_install.TRANSACTION
+                    journal = json.loads((pending / manage_install.JOURNAL).read_bytes())
+                    staged = self.prefix / journal["staged_launcher"]
+                    self.assertFalse(staged.exists())
+                    self.launcher.rename(staged)
+                    self.assertFalse(self.launcher.exists())
+                else:
+                    crashed2 = recover_cross_volume("update", stop_after_exchange=True)
+                    self.assertEqual(crashed2.returncode, 74, crashed2.stdout + crashed2.stderr)
+                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
 
-prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
-bin_dir = (prefix / "bin").resolve()
-share_dir = (prefix / "share").resolve()
-live_launcher = (prefix / manage_install.LAUNCHER).resolve()
-orig_rename = manage_install.rename_exclusive
-
-def unsupported_swap(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def w_rename(source, target):
-    src_p = Path(source).resolve()
-    dst_p = Path(target).resolve()
-    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    orig_rename(source, target)
-    if src_p == live_launcher and dst_p.parent == bin_dir:
-        os._exit(74)
-
-manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
-raise SystemExit(manage_install.main())
-"""
-                crashed2 = subprocess.run(
-                    [sys.executable, "-B", "-c", evict_crash_driver, "update", "--prefix", str(self.prefix)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
-                )
-                self.assertEqual(crashed2.returncode, 74, crashed2.stdout + crashed2.stderr)
-                self.assertFalse(self.launcher.exists())
-
-                retry_exdev_driver = """
-import errno
-import sys
-from pathlib import Path
-from scripts import manage_install
-
-prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
-bin_dir = (prefix / "bin").resolve()
-share_dir = (prefix / "share").resolve()
-orig_rename = manage_install.rename_exclusive
-
-def unsupported_swap(source, target):
-    raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def w_rename(source, target):
-    src_p = Path(source).resolve()
-    dst_p = Path(target).resolve()
-    if (src_p.is_relative_to(bin_dir) and dst_p.is_relative_to(share_dir)) or (src_p.is_relative_to(share_dir) and dst_p.is_relative_to(bin_dir)):
-        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    orig_rename(source, target)
-
-manage_install.rename_swap = unsupported_swap
-manage_install.rename_exclusive = w_rename
-raise SystemExit(manage_install.main())
-"""
-                res2 = subprocess.run(
-                    [sys.executable, "-B", "-c", retry_exdev_driver, action, "--prefix", str(self.prefix)],
-                    cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
-                )
+                res2 = recover_cross_volume(action)
                 self.assertIn("已恢复上次未完成", res2.stdout)
                 self.assertNotIn("EXDEV", res2.stderr)
                 self.assertFalse((self.base / manage_install.TRANSACTION).exists())
@@ -10398,14 +10496,10 @@ orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 orig_archive = manage_install._archive_launcher_on_volume
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
@@ -10421,7 +10515,7 @@ def w_archive(p_prefix, source, *, backup_id=None):
     os.kill(os.getpid(), signal.SIGKILL)
     return archived
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 manage_install._archive_launcher_on_volume = w_archive
 raise SystemExit(manage_install.main())
@@ -10455,21 +10549,17 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """
@@ -10531,21 +10621,17 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 buf = io.StringIO()
 try:
@@ -10677,14 +10763,10 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
@@ -10709,7 +10791,7 @@ def w_rename(source, target):
         assert dst_p.read_bytes() == edited_saved
         os.kill(os.getpid(), signal.SIGKILL)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """
@@ -10739,21 +10821,17 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """
@@ -10846,21 +10924,17 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 buf = io.StringIO()
 try:
@@ -10989,14 +11063,10 @@ orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 orig_archive = manage_install._archive_launcher_on_volume
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
@@ -11013,7 +11083,7 @@ def w_archive(p_prefix, source, *, backup_id=None):
         os.kill(os.getpid(), signal.SIGKILL)
     return archived
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 manage_install._archive_launcher_on_volume = w_archive
 try:
@@ -11046,21 +11116,17 @@ def crosses(source, target):
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
-if {mode == "enotsup"!r}:
-    def w_swap(source, target):
-        raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-else:
-    def w_swap(source, target):
-        if crosses(source, target):
-            raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-        orig_swap(source, target)
+def w_swap(source, target):
+    if crosses(source, target):
+        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
+    orig_swap(source, target)
 
 def w_rename(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     orig_rename(source, target)
 
-manage_install.rename_swap = w_swap
+{self._swap_probe(mode)}
 manage_install.rename_exclusive = w_rename
 raise SystemExit(manage_install.main())
 """

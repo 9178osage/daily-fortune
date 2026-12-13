@@ -119,6 +119,10 @@ def _legacy_package_re() -> re.Pattern[str]:
     return re.compile(re.escape((APP / "daily_fortune").as_posix()) + r"/[A-Za-z_][A-Za-z_0-9]*\.py\Z")
 
 
+def _has_flat_package(files: dict[str, str]) -> bool:
+    return (APP / "daily_fortune/__init__.py").as_posix() in files
+
+
 def _release_main_re() -> re.Pattern[str]:
     return re.compile(re.escape((APP / "releases").as_posix()) + r"/(?P<rid>v-[0-9a-f]{16})/main\.py\Z")
 
@@ -199,15 +203,19 @@ def _trampoline_bytes() -> bytes:
         "        return False\n"
         "\n"
         "\n"
-        "def _receipt_release_id(base_dir: Path) -> str | None:\n"
+        "def _read_receipt(base_dir: Path) -> dict:\n"
         '    receipt = base_dir / "receipt.json"\n'
         "    if not _regular(receipt):\n"
-        "        return None\n"
+        "        return {}\n"
         "    try:\n"
         '        data = json.loads(receipt.read_text(encoding="utf-8"))\n'
         "    except (OSError, UnicodeDecodeError, json.JSONDecodeError):\n"
-        "        return None\n"
-        '    files = data.get("files") if isinstance(data, dict) else None\n'
+        "        return {}\n"
+        "    return data if isinstance(data, dict) else {}\n"
+        "\n"
+        "\n"
+        "def _receipt_release_id(base_dir: Path) -> str | None:\n"
+        '    files = _read_receipt(base_dir).get("files")\n'
         "    if not isinstance(files, dict):\n"
         "        return None\n"
         "    rids = {\n"
@@ -253,6 +261,38 @@ def _trampoline_bytes() -> bytes:
         "    return candidates\n"
         "\n"
         "\n"
+        "def _run_restored_flat(app_dir: Path) -> None:\n"
+        "    # This dispatcher may already be in memory when a migration rolls back.\n"
+        "    # A versioned receipt must never fall through to the retained package.\n"
+        "    import hashlib\n"
+        "    receipt = _read_receipt(app_dir.parent)\n"
+        '    files = receipt.get("files")\n'
+        '    if receipt.get("schema") != 1 or not isinstance(files, dict):\n'
+        "        return\n"
+        "    if any(_RELEASE_MAIN_RE.fullmatch(key) for key in files):\n"
+        "        return\n"
+        '    package = app_dir / "daily_fortune"\n'
+        '    prefix = "app/daily_fortune/" if sys.platform == "win32" else "share/daily-fortune/app/daily_fortune/"\n'
+        "    expected = {k[len(prefix):]: v for k, v in files.items() if k.startswith(prefix)}\n"
+        '    if not _regular_dir(package) or not {"__init__.py", "cli.py"}.issubset(expected):\n'
+        "        return\n"
+        "    try:\n"
+        "        paths = list(package.iterdir())\n"
+        "        if {p.name for p in paths} != expected.keys():\n"
+        "            return\n"
+        "        for path in paths:\n"
+        "            if not _regular(path) or hashlib.sha256(path.read_bytes()).hexdigest() != expected[path.name]:\n"
+        "                return\n"
+        "    except OSError:\n"
+        "        return\n"
+        "    sys.path.insert(0, str(app_dir))\n"
+        "    try:\n"
+        "        from daily_fortune.cli import main\n"
+        "    finally:\n"
+        "        sys.path.pop(0)\n"
+        "    raise SystemExit(main())\n"
+        "\n"
+        "\n"
         "def _dispatch() -> None:\n"
         "    app_dir = Path(__file__).resolve().parent\n"
         "    last_error: FileNotFoundError | None = None\n"
@@ -269,6 +309,7 @@ def _trampoline_bytes() -> bytes:
         "                    raise\n"
         "                last_error = error\n"
         "                break\n"
+        "    _run_restored_flat(app_dir)\n"
         "    if last_error is not None:\n"
         "        raise last_error\n"
         '    raise FileNotFoundError(str(app_dir / "releases"))\n'
@@ -733,8 +774,14 @@ def application_payloads():
     return payloads
 
 
+def _receipt_schema(files: dict[str, str]) -> int:
+    # A migrated installation owns both the active release and the original
+    # flat modules. Never reinterpret an old, malformed mixed receipt.
+    return 2 if _has_flat_package(files) and _release_id_for_files(files) else 1
+
+
 def receipt_bytes(files):
-    receipt = {"schema": 1, "files": files}
+    receipt = {"schema": _receipt_schema(files), "files": files}
     return (json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
@@ -919,10 +966,12 @@ def _checked_receipt_object(receipt) -> dict[str, str]:
         not isinstance(receipt, dict)
         or set(receipt) != {"schema", "files"}
         or type(receipt["schema"]) is not int
-        or receipt["schema"] != 1
     ):
         raise InstallError("安装清单格式不受支持。")
-    return checked_hashes(receipt["files"])
+    files = checked_hashes(receipt["files"])
+    if receipt["schema"] != _receipt_schema(files):
+        raise InstallError("安装清单格式不受支持。")
+    return files
 
 
 def read_receipt(path):
@@ -954,8 +1003,8 @@ def checked_hashes(files) -> dict[str, str]:
                 raise InstallError("安装清单路径越界或不受支持：{}".format(relative))
         if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
             raise InstallError("安装清单校验值损坏。")
-    if saw_legacy and release_ids:
-        raise InstallError("安装清单格式不受支持。")
+    if saw_legacy and not _has_flat_package(files):
+        raise InstallError("安装清单缺少必要文件。")
     if len(release_ids) > 1:
         raise InstallError("安装清单格式不受支持。")
     if release_ids:
@@ -1063,14 +1112,14 @@ def check_file(path, expected):
 
 def check_application(app, files):
     rid = _release_id_for_files(files)
-    if rid is None:
-        package = app / "daily_fortune"
-        safe_parent_chain(app.parent, package)
-        allowed_dirs = {package}
-    else:
+    allowed_dirs: set[Path] = set()
+    if _has_flat_package(files):
+        safe_parent_chain(app.parent, app / "daily_fortune")
+        allowed_dirs.add(app / "daily_fortune")
+    if rid is not None:
         package = app / "releases" / rid / "daily_fortune"
         safe_parent_chain(app.parent, package)
-        allowed_dirs = {app / "releases", app / "releases" / rid, package}
+        allowed_dirs.update({app / "releases", app / "releases" / rid, package})
     actual: set[str] = set()
     for current, directories, names in os.walk(app, followlinks=False):
         for name in directories:
@@ -1293,6 +1342,46 @@ def rename_swap(source, target):
         if stat.S_ISLNK(info.st_mode) or reparse_point(info):
             raise InstallError("交换路径为符号链接或重解析点，已停止：{}".format(path))
     _darwin_renamex_np(src_path, dst_path, RENAME_SWAP)
+
+
+def _exchange_data(source: Path, target: Path) -> None:
+    """HFS+ supports exchanging file contents, but not RENAME_SWAP."""
+    try:
+        exchange = ctypes.CDLL(None, use_errno=True).exchangedata
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, "exchangedata unavailable") from error
+    exchange.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    fsopt_nofollow = 0x00000001
+    if exchange(os.fsencode(source), os.fsencode(target), fsopt_nofollow) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(source), None, str(target))
+
+
+def _exchange_slot(source: Path, target: Path, kind: str, *, publishing: bool = False) -> None:
+    try:
+        rename_swap(source, target)
+        return
+    except OSError as error:
+        if sys.platform != "darwin" or kind == "receipt" or error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
+            raise
+    # Never remove an entry point to make room for its replacement. Exchange
+    # both data forks on HFS+, or stop with the current command still present.
+    for path in (source, target):
+        if not regular(path) or path.lstat().st_nlink != 1:
+            raise InstallError("入口不是独立普通文件，已停止原子切换：{}".format(path))
+    if source.stat().st_dev != target.stat().st_dev:
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(source), None, str(target))
+    if publishing:
+        # HFS+ retains the mode and ACL at each name. Preserve these in the
+        # staged file too, so the captured backup retains the old metadata.
+        _copy_file_metadata(target, source)
+    try:
+        _exchange_data(source, target)
+    except OSError as error:
+        if error.errno in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
+            raise InstallError("文件系统不支持原子切换入口，已保留原文件：{}".format(target)) from error
+        raise
 
 
 class _ConcurrentModificationError(InstallError):
@@ -4099,9 +4188,9 @@ def _add_expected_tree(
         expected_dirs.add(prefix_rel.as_posix())
     expected_dirs.add((prefix_rel / "app").as_posix())
     rid = _release_id_for_files(files)
-    if rid is None:
+    if _has_flat_package(files):
         expected_dirs.add((prefix_rel / "app/daily_fortune").as_posix())
-    else:
+    if rid is not None:
         expected_dirs.add((prefix_rel / "app/releases").as_posix())
         expected_dirs.add((prefix_rel / "app/releases" / rid).as_posix())
         expected_dirs.add((prefix_rel / "app/releases" / rid / "daily_fortune").as_posix())
@@ -5410,6 +5499,11 @@ def _quarantine_extra_app_entries(
             release_dir: {"daily_fortune"},
             package: set(),
         }
+        if _has_flat_package(files):
+            flat = app / "daily_fortune"
+            required_dirs += (flat,)
+            allowed_child_dirs[app].add(flat.name)
+            allowed_child_dirs[flat] = set()
     expected = {
         Path(relative).relative_to(APP).as_posix(): value
         for relative, value in files.items()
@@ -5776,6 +5870,8 @@ def _slot_matches_expected(path: Path, slot: Path, files: dict[str, str]) -> boo
             if not stat.S_ISDIR(info.st_mode) or reparse_point(info):
                 return False
             rid = _release_id_for_files(files)
+            if rid is not None and _has_flat_package(files):
+                safe_parent_chain(path.parent, path / "daily_fortune")
             package = (
                 path / "daily_fortune"
                 if rid is None
@@ -6138,6 +6234,7 @@ def _execute_recovery_ops(
             created_dirs.append(directory)
 
     def restore_versioned_slot(src: Path, live: Path, *, src_is_edit: bool) -> None:
+        nonlocal irreversible_replace
         assert slot_contexts is not None
         assert old_files is not None and new_files is not None and concurrent_modified is not None
         ctx = slot_contexts[live]
@@ -6295,10 +6392,10 @@ def _execute_recovery_ops(
         swap_src = src
         copied_from_src: Optional[Path] = None
         copied_hash: Optional[str] = None
-        if _supports_rename_swap():
+        if sys.platform == "darwin":
             swapped = False
             try:
-                rename_swap(src, live)
+                _exchange_slot(src, live, slot_kind)
                 swapped = True
             except OSError as error:
                 if error.errno == errno.EXDEV and slot_kind == "launcher":
@@ -6326,18 +6423,14 @@ def _execute_recovery_ops(
                         stage_exdev_copy(src, staged_slot, raw, expected_h)
                         swap_src = staged_slot
                     copied_from_src = src
-                    try:
-                        rename_swap(swap_src, live)
-                        swapped = True
-                    except OSError as swap_err:
-                        if swap_err.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
-                            raise
-                elif error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
+                    _exchange_slot(swap_src, live, slot_kind)
+                    swapped = True
+                elif slot_kind != "receipt" or error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
                     raise
             if swapped:
                 if not _matches_expected_slot_file(swap_src, slot_kind, new_files):
                     if matches_restored(live):
-                        rename_swap(swap_src, live)
+                        _exchange_slot(swap_src, live, slot_kind)
                         if copied_from_src is not None:
                             assert copied_hash is not None
                             archive_source_with_copy(copied_from_src, swap_src, copied_hash)
@@ -6432,6 +6525,34 @@ def _execute_recovery_ops(
                 evict_path = cleanup_root / f".recover-evict-{uuid.uuid4().hex}-{live.name}"
 
         mkdirs_for_target(evict_path)
+        if sys.platform == "win32":
+            # Like publication, rollback must capture the displaced bytes in
+            # the same operation. A restart can reconcile both journal slots.
+            replace_file_with_backup(swap_src, live, evict_path)
+            irreversible_replace = True
+            captured_hash = _verified_slot_digest(evict_path, slot_kind, new_files)
+            if captured_hash is None:
+                captured = evict_path
+                if matches_restored(live):
+                    replace_file_with_backup(evict_path, live, swap_src)
+                    captured = swap_src
+                _archive_concurrent_capture(
+                    cleanup_root, captured, rel_under_pending,
+                    prefix=prefix, external_preserved=external_preserved,
+                )
+                concurrent_modified.add(live)
+                return
+            if not matches_restored(live):
+                concurrent_modified.add(live)
+            if evict_path != staged_slot:
+                deferred_unlinks.append(
+                    (evict_path, captured_hash, evict_path.parent, live, rel_under_pending)
+                )
+            return
+
+        # Only the receipt can temporarily move aside. A dispatcher can
+        # select a complete release without it. No command uses this path.
+        assert slot_kind == "receipt"
         try:
             rename_exclusive(live, evict_path)
         except FileNotFoundError:
@@ -6439,112 +6560,39 @@ def _execute_recovery_ops(
                 return
             raise
 
-        evict_hash = _verified_slot_digest(evict_path, slot_kind, new_files)
-        if evict_hash is None:
+        def archive_receipt(path: Path) -> None:
+            _archive_concurrent_capture(
+                cleanup_root, path, rel_under_pending,
+                prefix=prefix, external_preserved=external_preserved,
+            )
+
+        if not _matches_expected_slot_file(evict_path, slot_kind, new_files):
             try:
                 rename_exclusive(evict_path, live)
             except FileExistsError:
-                _archive_concurrent_capture(
-                    cleanup_root,
-                    evict_path,
-                    rel_under_pending,
-                    prefix=prefix,
-                    external_preserved=external_preserved,
-                )
-            if copied_from_src is not None:
-                assert copied_hash is not None
-                archive_source_with_copy(copied_from_src, swap_src, copied_hash)
-            else:
-                _archive_concurrent_capture(
-                    cleanup_root,
-                    swap_src,
-                    rel_under_pending,
-                    prefix=prefix,
-                    external_preserved=external_preserved,
-                )
+                archive_receipt(evict_path)
+            archive_receipt(swap_src)
             concurrent_modified.add(live)
             return
-
-        def restore_evict_on_error() -> None:
-            with suppress(OSError):
-                if not exists(live):
-                    rename_exclusive(evict_path, live)
-
-        def handle_concurrent_publish_race() -> None:
-            if copied_from_src is not None:
-                assert copied_hash is not None
-                archive_source_with_copy(copied_from_src, swap_src, copied_hash)
-            else:
-                _archive_concurrent_capture(
-                    cleanup_root,
-                    swap_src,
-                    rel_under_pending,
-                    prefix=prefix,
-                    external_preserved=external_preserved,
-                )
+        try:
+            rename_exclusive(swap_src, live)
+        except FileExistsError:
+            archive_receipt(swap_src)
             if exists(evict_path):
                 cur_evict_hash = _verified_slot_digest(evict_path, slot_kind, new_files)
                 if cur_evict_hash is None:
-                    _archive_concurrent_capture(
-                        cleanup_root,
-                        evict_path,
-                        rel_under_pending,
-                        prefix=prefix,
-                        external_preserved=external_preserved,
-                    )
-                elif evict_path != staged_slot or evict_path.name.startswith(".recover-evict-"):
+                    archive_receipt(evict_path)
+                elif evict_path != staged_slot:
                     deferred_unlinks.append(
                         (evict_path, cur_evict_hash, evict_path.parent, live, rel_under_pending)
                     )
             concurrent_modified.add(live)
-
-        try:
-            rename_exclusive(swap_src, live)
-        except FileExistsError:
-            handle_concurrent_publish_race()
             return
-        except OSError as error:
-            if error.errno != errno.EXDEV or slot_kind != "launcher" or copied_from_src is not None:
-                restore_evict_on_error()
-                raise
-            if staged_slot != evict_path and not exists(staged_slot):
-                copy_target = staged_slot
-            elif (
-                ctx.backup_launcher is not None
-                and ctx.backup_launcher != evict_path
-                and not exists(ctx.backup_launcher)
-            ):
-                copy_target = ctx.backup_launcher
-            else:
-                copy_target = live.parent / f"{STAGED_LAUNCHER_PREFIX}{uuid.uuid4().hex}"
-            copy_created = False
-            try:
-                raw = swap_src.read_bytes()
-                expected_h = digest(raw)
-                note_if_source_edited_before_copy(expected_h)
-                stage_exdev_copy(swap_src, copy_target, raw, expected_h)
-                copy_created = True
-                copied_hash = expected_h
-            except (OSError, InstallError):
-                with suppress(OSError):
-                    if copy_created and exists(copy_target):
-                        copy_target.unlink()
-                restore_evict_on_error()
-                raise
-            copied_from_src = swap_src
-            swap_src = copy_target
-            try:
-                rename_exclusive(swap_src, live)
-            except FileExistsError:
-                handle_concurrent_publish_race()
-                return
-            except OSError:
-                assert copied_hash is not None
-                with suppress(OSError, InstallError):
-                    if exists(swap_src):
-                        dispose_temp_copy(swap_src, copied_hash)
-                restore_evict_on_error()
-                raise
+        except OSError:
+            with suppress(OSError):
+                if not exists(live):
+                    rename_exclusive(evict_path, live)
+            raise
 
         completed.append(("move", live, evict_path))
         completed.append(("move", swap_src, live))
@@ -6581,28 +6629,8 @@ def _execute_recovery_ops(
                         prefix=prefix,
                         external_preserved=external_preserved,
                     )
-                if copied_from_src is not None:
-                    assert copied_hash is not None
-                    if vacated:
-                        archive_source_with_copy(copied_from_src, swap_src, copied_hash)
-                    elif src_is_edit or (
-                        exists(copied_from_src) and not _matches_file_digest(copied_from_src, copied_hash)
-                    ):
-                        _archive_concurrent_capture(
-                            cleanup_root,
-                            copied_from_src,
-                            rel_under_pending,
-                            prefix=prefix,
-                            external_preserved=external_preserved,
-                        )
-                elif vacated:
-                    _archive_concurrent_capture(
-                        cleanup_root,
-                        swap_src,
-                        rel_under_pending,
-                        prefix=prefix,
-                        external_preserved=external_preserved,
-                    )
+                if vacated:
+                    archive_receipt(swap_src)
                 concurrent_modified.add(live)
                 return
             if evict_path != staged_slot or evict_path.name.startswith(".recover-evict-"):
@@ -6611,9 +6639,6 @@ def _execute_recovery_ops(
                 )
         if not src_is_edit and not _matches_expected_slot_file(live, slot_kind, old_files):
             concurrent_modified.add(live)
-        if copied_from_src is not None:
-            assert copied_hash is not None
-            deferred_preserved_sources.append((copied_from_src, copied_hash, live, rel_under_pending))
 
     try:
         for kind, first, second in ops:
@@ -6778,7 +6803,10 @@ def _execute_recovery_ops(
             for kind, first, second in reversed(completed):
                 with suppress(OSError, InstallError):
                     if kind == "swap":
-                        rename_swap(first, second)
+                        if slot_contexts and second in slot_contexts:
+                            _exchange_slot(first, second, slot_contexts[second].kind)
+                        else:
+                            rename_swap(first, second)
                     elif kind == "move":
                         rename_exclusive(second, first)
             for copy_path, expected_h, label_root in reversed(created_temp_copies):
@@ -6929,7 +6957,6 @@ def _switch_versioned_file(
     saved_dest: Path,
     old_files: dict[str, str],
     new_files: dict[str, str],
-    backup_launcher: Optional[str] = None,
     backup_id: Optional[str] = None,
 ) -> None:
     def format_archived_label(archived: Path) -> str:
@@ -6940,18 +6967,18 @@ def _switch_versioned_file(
     safe_parent_chain(prefix, live.parent)
     if not regular(live):
         raise InstallError("文件已改动、缺失或为符号链接：{}".format(live))
-    if _supports_rename_swap():
+    if sys.platform == "darwin":
         swapped = False
         try:
-            rename_swap(staged_source, live)
+            _exchange_slot(staged_source, live, kind, publishing=True)
             swapped = True
         except OSError as error:
-            if error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
+            if kind != "receipt" or error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
                 raise
         if swapped:
             if not _matches_expected_slot_file(staged_source, kind, old_files):
                 if _matches_expected_slot_file(live, kind, new_files):
-                    rename_swap(staged_source, live)
+                    _exchange_slot(staged_source, live, kind)
                     if not _matches_expected_slot_file(staged_source, kind, new_files):
                         archived = _archive_concurrent_capture(
                             pending,
@@ -6984,7 +7011,7 @@ def _switch_versioned_file(
                 swap_captured_raw = staged_source.read_bytes()
                 if digest(swap_captured_raw) != old_files[LAUNCHER.as_posix()]:
                     if _matches_expected_slot_file(live, kind, new_files):
-                        rename_swap(staged_source, live)
+                        _exchange_slot(staged_source, live, kind)
                         if _matches_expected_slot_file(staged_source, kind, new_files):
                             raise _ConcurrentModificationError(
                                 "受管文件在更新期间被外部修改，已中止更新并保留修改：{}".format(live)
@@ -7026,32 +7053,21 @@ def _switch_versioned_file(
             not _matches_expected_slot_file(saved_dest, kind, old_files)
             or not _matches_expected_slot_file(live, kind, new_files)
         ):
-            with suppress(OSError, InstallError):
-                rename_exclusive(live, staged_source)
-                rename_exclusive(saved_dest, live)
             raise _ConcurrentModificationError(
-                "受管文件在 Windows 原子切换期间发生变化，已恢复原路径并停止：{}".format(live)
+                "受管文件在 Windows 原子切换期间发生变化，已停止更新：{}".format(live)
             )
         return
 
-    capture_path = saved_dest
-    try:
-        rename_exclusive(live, saved_dest)
-    except OSError as error:
-        if error.errno != errno.EXDEV or kind != "launcher" or backup_launcher is None:
-            raise
-        alt_capture = prefix / backup_launcher
-        safe_parent_chain(prefix, alt_capture.parent)
-        rename_exclusive(live, alt_capture)
-        capture_path = alt_capture
-
-    if not _matches_expected_slot_file(capture_path, kind, old_files):
+    # Only the non-executable receipt may use two exclusive renames.
+    assert kind == "receipt"
+    rename_exclusive(live, saved_dest)
+    if not _matches_expected_slot_file(saved_dest, kind, old_files):
         try:
-            rename_exclusive(capture_path, live)
+            rename_exclusive(saved_dest, live)
         except FileExistsError as conflict:
             archived = _archive_concurrent_capture(
                 pending,
-                capture_path,
+                saved_dest,
                 saved_dest.relative_to(pending),
                 prefix=prefix,
             )
@@ -7068,7 +7084,7 @@ def _switch_versioned_file(
     except FileExistsError as conflict:
         archived = _archive_concurrent_capture(
             pending,
-            capture_path,
+            saved_dest,
             saved_dest.relative_to(pending),
             prefix=prefix,
         )
@@ -7129,30 +7145,8 @@ def _switch_versioned_file(
             )
         )
 
-    captured_raw: Optional[bytes] = None
-    capture_ok = True
-    if capture_path != saved_dest:
-        try:
-            if not regular(capture_path):
-                capture_ok = False
-            else:
-                captured_raw = capture_path.read_bytes()
-                capture_ok = digest(captured_raw) == old_files[LAUNCHER.as_posix()]
-        except OSError:
-            capture_ok = False
-    else:
-        capture_ok = _matches_expected_slot_file(capture_path, kind, old_files)
-
-    if not capture_ok:
-        restore_edited_capture(capture_path)
-    if capture_path != saved_dest:
-        assert captured_raw is not None
-        _write_copy_with_metadata(capture_path, saved_dest, captured_raw)
-        archived_old = _archive_launcher_on_volume(prefix, capture_path, backup_id=backup_id)
-        if not _matches_expected_slot_file(archived_old, kind, old_files):
-            raise _ConcurrentModificationError(
-                "受管文件在更新期间被外部修改，已中止更新并保留修改：{}".format(live)
-            )
+    if not _matches_expected_slot_file(saved_dest, kind, old_files):
+        restore_edited_capture(saved_dest)
 
 
 def _plan_versioned_slot(
@@ -7925,7 +7919,16 @@ def _recover_versioned_update(
         and exists(saved_old_code)
         and not exists(live_old_code)
     )
-    if code_changed and exists(saved_old_code) and exists(live_old_code):
+    retaining_flat = old_rid is None and _has_flat_package(new_files)
+    if retaining_flat and exists(saved_old_code) and exists(live_old_code):
+        # The original package never left the live path. Only the verified
+        # snapshot in the transaction is disposable, not any added files.
+        _quarantine_extra_dir_entries(
+            saved_old_code,
+            {Path(path).name for path in old_files if _legacy_package_re().fullmatch(path)},
+            pending / ".preserved-from-app", old_code_rel, trusted_root=pending,
+        )
+    elif code_changed and exists(saved_old_code) and exists(live_old_code):
         preserve_root = pending / ".preserved-from-app"
         safe_parent_chain(pending, preserve_root)
         preserve_root.mkdir(mode=0o700, exist_ok=True)
@@ -8040,11 +8043,15 @@ def _recover_versioned_update(
         ops.append(main_op)
     if launcher_op is not None:
         ops.append(launcher_op)
+    # A process that already read the dispatcher must see the restored
+    # receipt before the last release disappears.
+    if retaining_flat and receipt_op is not None:
+        ops.append(receipt_op)
     if evacuate_new_code:
         ops.append(("move", live_new_code, evacuation_root / APP.name / new_code_rel))
     if remove_releases_dir:
         ops.append(("rmdir_empty", live_releases, live_releases))
-    if receipt_op is not None:
+    if not retaining_flat and receipt_op is not None:
         ops.append(receipt_op)
 
     _preflight_recovery_ops(
@@ -8055,7 +8062,7 @@ def _recover_versioned_update(
     )
 
     allowed_live_app = {"main.py", "releases"}
-    if old_rid is None:
+    if _has_flat_package(old_files):
         allowed_live_app.add("daily_fortune")
     _quarantine_extra_dir_entries(
         live_app,
@@ -8092,6 +8099,12 @@ def _recover_versioned_update(
             old_files,
             pending / ".preserved-from-app",
             trusted_root=prefix,
+            allow_modified_out=concurrent_modified if concurrent_abort else None,
+        )
+    if old_rid is not None and _has_flat_package(old_files):
+        _quarantine_extra_code_entries(
+            live_app / "daily_fortune", Path("daily_fortune"), old_files,
+            pending / ".preserved-from-app", trusted_root=prefix,
             allow_modified_out=concurrent_modified if concurrent_abort else None,
         )
     if evacuate_new_code:
@@ -8619,7 +8632,6 @@ def apply_change(
                     saved_dest=pending / LAUNCHER,
                     old_files=old_files,
                     new_files=new_files,
-                    backup_launcher=backup_launcher,
                     backup_id=backup_id,
                 )
             if main_changed:
@@ -8636,9 +8648,15 @@ def apply_change(
             if code_changed:
                 live_old_dir = prefix / APP / old_code_rel
                 retired_old_dir = pending / "app" / old_code_rel
-                rename_exclusive(live_old_dir, retired_old_dir)
+                # Legacy interpreters can still import modules by their original
+                # names long after the dispatcher has taken over.
+                retire_source = (
+                    pending / "new/app" / old_code_rel
+                    if old_code_rel == Path("daily_fortune") and _has_flat_package(new_files) else live_old_dir
+                )
+                rename_exclusive(retire_source, retired_old_dir)
                 if not _code_dir_matches_files(retired_old_dir, old_code_rel, old_files):
-                    rename_exclusive(retired_old_dir, live_old_dir)
+                    rename_exclusive(retired_old_dir, retire_source)
                     raise _ConcurrentModificationError(
                         "受管程序目录在更新期间被外部修改，已中止更新并保留修改：{}".format(live_old_dir)
                     )
@@ -8727,6 +8745,11 @@ def update(prefix):
     old_files = check_installation(prefix)
     payloads = application_payloads()
     new_files = {relative: digest(content) for relative, content in payloads.items()}
+    # A flat process predating this installer has no lease or snapshot. Keep
+    # exactly its original package under receipt control until uninstall.
+    flat_re = _legacy_package_re()
+    flat_files = {k: v for k, v in old_files.items() if flat_re.fullmatch(k)}
+    new_files.update(flat_files)
     launcher_key = LAUNCHER.as_posix()
     launcher_hash = old_files[launcher_key]
     replacement = None
@@ -8763,6 +8786,16 @@ def update(prefix):
             target = stage / Path(relative).relative_to(BASE)
             target.parent.mkdir(parents=True, exist_ok=True)
             write_new(target, content, 0o644)
+        if flat_files and _release_id_for_files(old_files) is None:
+            package = prefix / APP / "daily_fortune"
+            safe_parent_chain(prefix, package)
+            flat_backup = stage / "app/daily_fortune"
+            flat_backup.mkdir()
+            for relative, expected in flat_files.items():
+                source = prefix / relative
+                check_file(source, expected)
+                _write_copy_with_metadata(source, flat_backup / source.name, source.read_bytes())
+                check_file(flat_backup / source.name, expected)
         write_new(stage / RECEIPT.name, receipt_bytes(new_files), 0o600)
         if replacement is not None and staged_launcher_rel is not None:
             staged_launcher_path = prefix / staged_launcher_rel

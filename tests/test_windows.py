@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from daily_fortune import __version__
+from scripts import manage_install
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIEW_ARGS = ("--date", "2026-11-08", "--plain")
@@ -542,3 +543,143 @@ raise SystemExit(manage_install.main())
             with self.assertRaises(OSError):
                 with _windows.virtual_terminal(Stream()):
                     pass
+
+    def test_conflict_delivery_replays_across_all_three_entrypoints(self):
+        retire_driver = """
+import os
+import sys
+from pathlib import Path
+from scripts import manage_install
+
+prefix = manage_install.prefix_path(sys.argv[1])
+old_files = manage_install.read_receipt(prefix / manage_install.RECEIPT)
+launcher = prefix / manage_install.LAUNCHER
+original = launcher.read_bytes()
+new_files = dict(old_files)
+new_files[manage_install.LAUNCHER.as_posix()] = manage_install.digest(b"rem new launcher\\r\\n")
+
+pending = prefix / manage_install.TRANSACTION
+internal = pending / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+internal.parent.mkdir(parents=True)
+internal.write_bytes(original + b"rem archived edit\\r\\n")
+reference = (
+    prefix
+    / "bin"
+    / manage_install.BIN_PRESERVED_DIR
+    / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+    / manage_install.LAUNCHER.name
+)
+reference.parent.mkdir(parents=True)
+reference.write_bytes(original)
+(pending / manage_install.JOURNAL).write_bytes(
+    manage_install.json.dumps(
+        {"schema": 1, "old": old_files, "new": new_files, "backup_id": "c" * 32}
+    ).encode("utf-8")
+)
+launcher.write_bytes(original + b"rem live edit\\r\\n")
+
+orig_rename = manage_install.rename_exclusive
+
+def stop_after_retire_move(source, target):
+    orig_rename(source, target)
+    if Path(source) == pending:
+        os._exit(73)
+
+manage_install.rename_exclusive = stop_after_retire_move
+manage_install._raise_recovered_concurrent_abort(
+    prefix,
+    pending,
+    journal=manage_install._Journal(old_files=old_files, new_files=new_files, backup_id="c" * 32),
+    old_files=old_files,
+    new_files=new_files,
+    concurrent_modified={launcher},
+    external_preserved=(reference,),
+)
+"""
+        for action in ("install", "update", "uninstall"):
+            with self.subTest(action=action):
+                prefix = manage_install.prefix_path(self.external_directory / f"win-conflict-{action}")
+                self.manage("install", "-Prefix", prefix)
+                launcher = prefix / "bin/daily-fortune.cmd"
+                original = launcher.read_bytes()
+                live_edit = original + b"rem live edit\r\n"
+                archived_edit = original + b"rem archived edit\r\n"
+                reference = (
+                    prefix
+                    / "bin"
+                    / manage_install.BIN_PRESERVED_DIR
+                    / f"{manage_install.PRESERVED_PREFIX}{'a' * 32}"
+                    / manage_install.LAUNCHER.name
+                )
+                crashed = subprocess.run(
+                    [sys.executable, "-B", "-c", retire_driver, str(prefix)],
+                    cwd=ROOT,
+                    env=self.env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
+                (retained,) = (prefix / manage_install.BACKUPS).glob(
+                    f"{manage_install.PRESERVED_PREFIX}*"
+                )
+                expected_archived = retained / ".preserved-concurrent-edit" / manage_install.LAUNCHER
+
+                result = self.manage(action, "-Prefix", prefix, expected_exit=1)
+                self.assertIn(f"本轮冲突的现行受管文件编辑位于：{launcher}", result.stderr)
+                self.assertIn(f"本轮冲突的归档编辑已保留至：{expected_archived}", result.stderr)
+                self.assertIn(
+                    f"本轮冲突对应的原始清单参考副本（未被修改）已保留至：{reference}",
+                    result.stderr,
+                )
+                self.assertNotIn("另一份编辑", result.stderr)
+                delivery_root = prefix / manage_install.PRESERVED_DIR
+                self.assertFalse(
+                    (delivery_root / manage_install.CONFLICT_DELIVERY_PENDING_RECORD).exists()
+                )
+                self.assertFalse(
+                    (delivery_root / manage_install.CONFLICT_DELIVERY_REPORTED_RECORD).exists()
+                )
+                self.assertEqual(launcher.read_bytes(), live_edit)
+                self.assertEqual(expected_archived.read_bytes(), archived_edit)
+                self.assertEqual(reference.read_bytes(), original)
+
+        with self.subTest(case="corrupt pending conflict record and invalid role do not crash"):
+            corrupt_prefix = manage_install.prefix_path(self.external_directory / "win-conflict-corrupt")
+            self.manage("install", "-Prefix", corrupt_prefix)
+            delivery_root = corrupt_prefix / manage_install.PRESERVED_DIR
+            delivery_root.mkdir(exist_ok=True)
+            corrupt_record = delivery_root / manage_install.CONFLICT_DELIVERY_PENDING_RECORD
+            corrupt_record.write_text("{", encoding="utf-8")
+            refused = self.manage("install", "-Prefix", corrupt_prefix, expected_exit=1)
+            self.assertIn("拒绝覆盖", refused.stderr)
+            self.assertEqual(corrupt_record.read_text(encoding="utf-8"), "{")
+
+            bad_roles: tuple[object, ...] = ([], {})
+            for bad_role in bad_roles:
+                corrupt_record.write_text(
+                    json.dumps(
+                        {
+                            "schema": 2,
+                            "entries": [
+                                {
+                                    "path": str(corrupt_prefix / "bin/daily-fortune.cmd"),
+                                    "relative": None,
+                                    "hash": "a" * 64,
+                                    "transaction_id": "d" * 32,
+                                    "retained_root": None,
+                                    "role": bad_role,
+                                    "slot": "bin/daily-fortune.cmd",
+                                    "original_hash": "b" * 64,
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                for action in ("install", "update", "uninstall"):
+                    res = self.manage(action, "-Prefix", corrupt_prefix, expected_exit=1)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("TypeError", res.stderr)

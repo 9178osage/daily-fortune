@@ -683,3 +683,114 @@ manage_install._raise_recovered_concurrent_abort(
                     res = self.manage(action, "-Prefix", corrupt_prefix, expected_exit=1)
                     self.assertNotIn("Traceback", res.stderr)
                     self.assertNotIn("TypeError", res.stderr)
+
+    def test_live_receipt_canonical_equivalence_and_legacy_archive_across_entrypoints(self):
+        m = manage_install
+        self.manage("install")
+        self.assertIn(__version__, self.run_launcher("--version"))
+        prefix = m.prefix_path(self.installation)
+        launcher = prefix / m.LAUNCHER
+        # Keep all three operations in the refusal path after replay.
+        edited = launcher.read_bytes() + b"rem independent edit\r\n"
+        launcher.write_bytes(edited)
+        receipt = prefix / m.RECEIPT
+        files = m.read_receipt(receipt)
+        canonical = m.receipt_bytes(files)
+        canonical_digest = m.digest(canonical)
+        compact = json.dumps(
+            {"schema": 1, "files": files},
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        reordered = (
+            json.dumps(
+                {"files": dict(reversed(list(files.items()))), "schema": 1},
+                indent=4,
+                ensure_ascii=True,
+            )
+            .replace("\n", "\r\n")
+            .encode("utf-8")
+            + b"\r\n"
+        )
+        changed = json.dumps(
+            {"schema": 1, "files": {**files, m.LAUNCHER.as_posix(): "f" * 64}},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        pending = prefix / m.PRESERVED_DIR / m.CONFLICT_DELIVERY_PENDING_RECORD
+        reported = prefix / m.PRESERVED_DIR / m.CONFLICT_DELIVERY_REPORTED_RECORD
+        actions = ("install", "update", "uninstall")
+
+        def stage(entry: dict[str, object]) -> None:
+            m._write_conflict_delivery_entries(
+                prefix,
+                m.CONFLICT_DELIVERY_PENDING_RECORD,
+                m.CONFLICT_DELIVERY_PENDING_TEMP_RECORD,
+                [entry],
+                "冲突待提示记录",
+            )
+
+        def replay(action: str) -> str:
+            err = self.manage(action, expected_exit=1).stderr
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(launcher.read_bytes(), edited)
+            return err
+
+        receipt_cases = (
+            ("compact", compact, True),
+            ("reordered", reordered, True),
+            ("changed", changed, False),
+            ("truncated", compact[:-6], False),
+        )
+        for action in actions:
+            for variant, raw, valid in receipt_cases:
+                with self.subTest(case="live_receipt", action=action, variant=variant):
+                    stage(
+                        {
+                            "transaction_id": "e" * 32,
+                            "retained_root": None,
+                            "path": str(receipt),
+                            "relative": None,
+                            "hash": canonical_digest,
+                            "role": "current_reference",
+                            "slot": m.RECEIPT.as_posix(),
+                            "original_hash": canonical_digest,
+                        }
+                    )
+                    receipt.write_bytes(raw)
+                    result = replay(action)
+                    self.assertEqual(receipt.read_bytes(), raw)
+                    self.assertEqual(pending.exists(), not valid)
+                    if not valid:
+                        self.assertIn("内容较登记时已变化", result)
+                        self.assertNotIn("内容与原清单一致", result)
+                        receipt.write_bytes(canonical)
+                        result = replay(action)
+                    self.assertIn("内容与原清单一致", result)
+                    self.assertNotIn("内容较登记时已变化", result)
+                    self.assertFalse(pending.exists())
+                    self.assertFalse(reported.exists())
+
+        relative = ".preserved-concurrent-edit/bin/daily-fortune.cmd"
+        candidate = prefix / m.BACKUPS / (m.PRESERVED_PREFIX + "1" * 32) / relative
+        candidate.parent.mkdir(parents=True)
+        stage(
+            {
+                "path": str(prefix / m.TRANSACTION / relative),
+                "relative": relative,
+                "hash": m.digest(b"current"),
+            }
+        )
+        for index, action in enumerate(actions):
+            with self.subTest(case="legacy_archive_mismatch", action=action):
+                payload = f"older copy {index}".encode("utf-8")
+                candidate.write_bytes(payload)
+                first = replay(action)
+                self.assertIn("发现旧格式候选，内容与登记摘要不符，无法确认所属轮次", first)
+                self.assertIn(str(candidate), first)
+                self.assertNotIn("本轮", first)
+                self.assertNotIn("内容较登记时已变化", first)
+                repeat = replay(actions[(index + 1) % 3])
+                self.assertNotIn(str(candidate), repeat)
+                self.assertNotIn("发现旧格式候选", repeat)
+                self.assertTrue(pending.exists())
+                self.assertEqual(candidate.read_bytes(), payload)

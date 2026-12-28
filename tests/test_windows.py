@@ -582,6 +582,17 @@ raise SystemExit(manage_install.main())
         self.manage("update", expected_exit=1)
         self.assertTrue(receipt_path.exists())
 
+    def test_repair_replaces_missing_program_files_and_keeps_draw_history(self):
+        self.manage("install")
+        self.run_launcher("--plain")
+        (module,) = self.installation.glob("app/releases/*/daily_fortune/render.py")
+        module.unlink()
+        self.assertIn("update.ps1 -Repair", self.manage("update", expected_exit=1).stderr)
+        self.manage("update", "-Repair")
+        self.assertIn("同日诸元未变", self.run_launcher("--plain"))
+        self.assertEqual(len(list(self.installation.glob("backups/daily-fortune-preserved-*/app/main.py"))), 1)
+        self.manage("uninstall")
+
     def test_unknown_file_and_directory_survive_uninstall_refusal(self):
         self.manage("install")
         unknown_file = self.installation / "app/personal.txt"

@@ -92,6 +92,8 @@ MARKER_TMP_PREFIX = ".daily-fortune-marker-"
 TRANSACTION = ".daily-fortune-transaction"
 STAGING = ".daily-fortune-staging"
 JOURNAL = "journal.json"
+# Written by Finder or Explorer whenever someone opens the folder.
+OS_METADATA_NAMES = (".DS_Store", "Thumbs.db", "desktop.ini")
 HEX32_NAME = re.compile(r"[0-9a-f]{32}\Z")
 PRESERVED_UUID_NAME = re.compile(re.escape(PRESERVED_PREFIX) + r"[0-9a-f]{32}\Z")
 BACKUP_UUID_NAME = re.compile(re.escape(BACKUP_PREFIX) + r"(?P<id>[0-9a-f]{32})\Z")
@@ -315,13 +317,21 @@ def _trampoline_bytes() -> bytes:
         "\n"
         "\n"
         'if __name__ == "__main__":\n'
-        "    _dispatch()\n"
+        "    try:\n"
+        "        _dispatch()\n"
+        "    except (FileNotFoundError, ModuleNotFoundError) as error:\n"
+        '        command = ".\\\\update.ps1 -Repair" if sys.platform == "win32" else "sh update.sh --repair"\n'
+        '        raise SystemExit(f"今日运势：程序文件缺失或不完整（{error}）。请在源码目录运行 {command} 修复。")\n'
     )
     return script.encode("utf-8")
 
 
 class InstallError(Exception):
     pass
+
+
+class _DamagedInstallation(InstallError):
+    """The installation can no longer be verified or recovered as it is."""
 
 
 def _error_text(error: BaseException) -> str:
@@ -1138,7 +1148,12 @@ def check_removable(path):
 
 def check_file(path, expected):
     if not regular(path) or digest(path.read_bytes()) != expected:
-        raise InstallError("文件已改动、缺失或为符号链接：{}".format(path))
+        raise _DamagedInstallation("文件已改动、缺失或为符号链接：{}".format(path))
+
+
+def _name_list(names) -> str:
+    listed = sorted(names)
+    return "、".join(listed[:5]) + (" 等 {} 个".format(len(listed)) if len(listed) > 5 else "")
 
 
 def check_application(app, files):
@@ -1156,12 +1171,17 @@ def check_application(app, files):
         for name in directories:
             path = Path(current) / name
             if path not in allowed_dirs:
-                raise InstallError("程序目录含未知目录或符号链接：{}".format(path))
+                raise _DamagedInstallation("程序目录含未知目录或符号链接：{}".format(path))
         actual.update((Path(current) / name).relative_to(app).as_posix() for name in names)
     expected = {Path(relative).relative_to(APP).as_posix(): value
                 for relative, value in files.items() if relative != LAUNCHER.as_posix()}
     if actual != expected.keys():
-        raise InstallError("程序文件缺失或含未知文件，请检查 {}。".format(app))
+        problems = "；".join(
+            "{}：{}".format(title, _name_list(names))
+            for title, names in (("缺失", expected.keys() - actual), ("未知", actual - expected.keys()))
+            if names
+        )
+        raise _DamagedInstallation("程序文件缺失或含未知文件（{}），请检查 {}。".format(problems, app))
     for relative, value in expected.items():
         check_file(app / relative, value)
 
@@ -1178,7 +1198,12 @@ def check_installation(
     safe_parent_chain(prefix, base)
     if exists(base / PRESERVED_DIR):
         safe_parent_chain(prefix, base / PRESERVED_DIR)
-    files = read_receipt(prefix / RECEIPT)
+    try:
+        files = read_receipt(prefix / RECEIPT)
+    except InstallError as error:
+        if exists(prefix / APP):
+            raise _DamagedInstallation(str(error)) from error
+        raise
     allowed = {"app", "state", PRESERVED_DIR, "receipt.json"}
     if WINDOWS:
         allowed.update({"bin", LOCK_NAME, BACKUPS, BIN_BACKUPS_DIR, BIN_PRESERVED_DIR})
@@ -1197,7 +1222,7 @@ def check_installation(
                 allowed.add(entry.name)
     unknown = set(p.name for p in base.iterdir()) - allowed
     if unknown:
-        raise InstallError("安装目录含未知文件：{}".format("、".join(sorted(unknown))))
+        raise _DamagedInstallation("安装目录含未知文件：{}".format("、".join(sorted(unknown))))
     safe_parent_chain(prefix, prefix / STATE)
     launcher = prefix / LAUNCHER
     safe_parent_chain(prefix, launcher.parent)
@@ -8149,7 +8174,10 @@ def recover_change(prefix, *, concurrent_abort: bool = False) -> Optional[str]:
     if not exists(pending):
         return None
     safe_parent_chain(prefix, pending)
-    journal = _parse_journal(pending)
+    try:
+        journal = _parse_journal(pending)
+    except InstallError as error:
+        raise _DamagedInstallation(str(error)) from error
     old_files = journal.old_files
     new_files = journal.new_files
     if old_files is not None and new_files is not None and _release_id_for_files(new_files) is not None:
@@ -8777,6 +8805,113 @@ def _prune_backups(prefix: Path) -> None:
         print("已清理 {} 份较早的备份，保留最近 {} 份。".format(removed, BACKUPS_KEPT))
 
 
+def _discard_os_metadata(prefix: Path) -> None:
+    if not exists(prefix / RECEIPT) and not exists(prefix / STATE):
+        return  # The directory is not ours yet.
+    releases = prefix / APP / "releases"
+    directories = [prefix / BASE, prefix / APP, prefix / APP / "daily_fortune", releases]
+    with suppress(OSError):
+        directories += [path for entry in releases.iterdir() for path in (entry, entry / "daily_fortune")]
+    for directory in directories:
+        with suppress(OSError, InstallError):
+            safe_parent_chain(prefix, directory)
+            for name in OS_METADATA_NAMES:
+                if regular(directory / name):
+                    (directory / name).unlink()
+
+
+def _reinstall(prefix: Path) -> None:
+    """Move an installation that cannot be verified aside, then install afresh.
+
+    Nothing is deleted and state/ is never touched. If the new installation
+    fails, the previous files are moved back.
+    """
+    base = prefix / BASE
+    bin_dir = prefix / LAUNCHER.parent
+    launcher = prefix / LAUNCHER
+    safe_parent_chain(prefix, base)
+    safe_parent_chain(prefix, bin_dir)
+    if not exists(base):
+        raise InstallError("没有找到可修复的安装，请先执行 {}：{}".format(INSTALL_SCRIPT, base))
+    if exists(launcher) and not (regular(launcher) and b"DAILY_FORTUNE_HOME" in launcher.read_bytes()):
+        raise InstallError("命令文件不是由安装器生成，拒绝替换：{}".format(launcher))
+    kept = {STATE.name, PRESERVED_DIR}
+    if WINDOWS:
+        kept |= {bin_dir.name, LOCK_NAME, BACKUPS, BIN_BACKUPS_DIR, BIN_PRESERVED_DIR}
+    sources = [entry for entry in sorted(base.iterdir()) if entry.name not in kept]
+    # Notices about earlier conflicts point at files that are archived here.
+    for name in (CONFLICT_DELIVERY_PENDING_RECORD, CONFLICT_DELIVERY_REPORTED_RECORD):
+        if exists(base / PRESERVED_DIR / name):
+            sources.append(base / PRESERVED_DIR / name)
+    if exists(bin_dir):
+        leftovers = ("daily-fortune-launcher-", "daily-fortune-unlink-guard-")
+        sources += [
+            entry for entry in sorted(bin_dir.iterdir())
+            if entry == launcher or (entry.name.startswith(".") and entry.name.lstrip(".").startswith(leftovers))
+        ]
+
+    archive = preserved_directory(prefix, source=base) / (PRESERVED_PREFIX + uuid.uuid4().hex)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        archive.mkdir(mode=0o700)
+        for source in sources:
+            relative = source.relative_to(base if source.is_relative_to(base) else prefix)
+            target = archive / relative
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                rename_exclusive(source, target)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                target = _move_to_on_volume_archive(
+                    prefix,
+                    source,
+                    primary_root=prefix / BIN_PRESERVED_DIR,
+                    fallback_root=bin_dir / BIN_PRESERVED_DIR,
+                    subdir_name=archive.name,
+                    rel_under_archive=relative,
+                )
+            moved.append((source, target))
+        install(prefix)
+    except BaseException:
+        for source, target in reversed(moved):
+            with suppress(OSError):
+                rename_exclusive(target, source)
+            _cleanup_empty_dirs_up_to(target.parent, next(p for p in target.parents if p.name == archive.name))
+        with suppress(OSError):
+            archive.rmdir()
+        if exists(archive):
+            print("部分原有文件未能放回，仍保留在：{}".format(archive), file=sys.stderr)
+        raise
+    with suppress(OSError):
+        archive.rmdir()
+    places = sorted({archive if target.is_relative_to(archive) else target for _, target in moved})
+    print("修复完成。" + ("原有程序文件已归档至：{}".format("、".join(map(str, places))) if places else ""))
+
+
+@contextmanager
+def _reinstalling_on_failure(prefix: Path, enabled: bool):
+    try:
+        yield
+    except (OSError, InstallError) as error:
+        if not enabled:
+            raise
+        print("常规更新无法继续：{}".format(error), file=sys.stderr)
+        _reinstall(prefix)
+
+
+def _update_command(prefix: Path, *, repair: bool = False) -> str:
+    command = ".\\update.ps1" if WINDOWS else "sh update.sh"
+    if repair:
+        command += " -Repair" if WINDOWS else " --repair"
+    with suppress(OSError, InstallError):
+        if prefix == prefix_path(default_prefix()):
+            return command
+    if WINDOWS:
+        return "{} -Prefix {}".format(command, powershell_quote(prefix))
+    return "{} --prefix {}".format(command, shlex.quote(str(prefix)))
+
+
 def default_prefix():
     if WINDOWS:
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -8931,7 +9066,13 @@ def main():
     parser.add_argument("action", choices=actions)
     location = r"%%LOCALAPPDATA%%\daily-fortune" if WINDOWS else "~/.local"
     parser.add_argument("--prefix", help="安装根目录（默认 {}）".format(location))
+    parser.add_argument(
+        "--repair", action="store_true",
+        help="仅用于 update：安装损坏、无法正常更新时，归档现有程序文件并重新安装",
+    )
     args = parser.parse_args()
+    if args.repair and args.action != "update":
+        parser.error("--repair 只能与 update 一起使用。")
     label, action = actions[args.action]
     prefix = None
     created_prefix = False
@@ -8952,7 +9093,8 @@ def main():
                 pass
             else:
                 created_prefix = not prefix_existed
-        with installation_lock(prefix):
+        with installation_lock(prefix), _reinstalling_on_failure(prefix, args.repair):
+            _discard_os_metadata(prefix)
             _recover_unlink_preserved_notices(prefix)
             _replay_conflict_deliveries(prefix)
             if _has_uncommitted_initial_install(prefix):
@@ -8999,6 +9141,13 @@ def main():
         if action is install and WINDOWS and prefix is not None:
             _cleanup_failed_windows_install(prefix, created_prefix, lock_existed)
         print("{}失败：{}".format(label, error), file=sys.stderr)
+        if prefix is not None:
+            if action is install and exists(prefix / APP):
+                print("此处已有安装。更新请运行 {}；程序文件缺失或损坏时运行 {}。".format(
+                    _update_command(prefix), _update_command(prefix, repair=True)), file=sys.stderr)
+            elif isinstance(error, _DamagedInstallation):
+                print("请在源码目录运行 {} 修复，再重试。现有程序文件会先归档，抽签记录不受影响。".format(
+                    _update_command(prefix, repair=True)), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         if action is install and WINDOWS and prefix is not None:

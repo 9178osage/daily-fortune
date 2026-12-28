@@ -37,9 +37,9 @@ class InstallTests(unittest.TestCase):
         self.env = dict(os.environ, PATH="/usr/bin:/bin", PYTHON=sys.executable)
         self.env.pop("DAILY_FORTUNE_HOME", None)
 
-    def manage(self, action, success=True, env=None, manager=MANAGER):
+    def manage(self, action, *options, success=True, env=None, manager=MANAGER):
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(manager), action, "--prefix", str(self.prefix)],
+            [sys.executable, "-I", "-B", str(manager), action, *options, "--prefix", str(self.prefix)],
             text=True, capture_output=True, env=env or self.env, timeout=30,
         )
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
@@ -239,6 +239,97 @@ raise SystemExit(manage_install.main())
             sorted(path.relative_to(self.prefix).as_posix() for path in self.prefix.rglob("*")),
             ["bin", "share", "share/daily-fortune", "share/daily-fortune/state"],
         )
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_finder_metadata_never_blocks_maintenance(self):
+        self.manage("install")
+        (release,) = (self.base / "app/releases").iterdir()
+        folders = (self.base, self.base / "app", self.base / "app/releases", release, release / "daily_fortune")
+        for action in ("update", "uninstall"):
+            for folder in folders:
+                (folder / ".DS_Store").write_bytes(b"finder")
+            self.manage(action)
+        (self.base / ".DS_Store").write_bytes(b"finder")
+        self.manage("install")
+        self.manage("uninstall")
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_repair_replaces_a_damaged_installation_and_keeps_draw_history(self):
+        def package():
+            (release,) = (self.base / "app/releases").iterdir()
+            return release / "daily_fortune"
+
+        def damage_modules():
+            (package() / "content.py").write_bytes((package() / "content.py").read_bytes() + b"# my edit\n")
+            (package() / "followup.py").unlink()
+            broken = subprocess.run([str(self.launcher)], capture_output=True, text=True, env=self.env)
+            self.assertEqual(broken.returncode, 1)
+            self.assertIn("程序文件缺失或不完整", broken.stderr)
+            self.assertNotIn("Traceback", broken.stderr)
+
+        def damage_transaction():
+            pending = self.base / manage_install.TRANSACTION
+            pending.mkdir()
+            (pending / "journal.json").write_text("{truncated", encoding="utf-8")
+
+        cases = (
+            (damage_modules, "缺失：releases/"),
+            (lambda: (self.base / "receipt.json").unlink(), "未找到普通安装清单"),
+            (lambda: self.launcher.unlink(), "文件已改动、缺失"),
+            (damage_transaction, "安装恢复记录损坏"),
+        )
+        for number, (damage, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                self.prefix = manage_install.prefix_path(self.root / f"repair {number}")
+                self.manage("install")
+                self.run_installed()
+                state = {path.name: path.read_bytes() for path in (self.base / "state").iterdir()}
+                damage()
+                damaged = {path.read_bytes() for path in self.base.joinpath("app").rglob("*.py")}
+                for action in ("update", "uninstall"):
+                    failure = self.manage(action, success=False).stderr
+                    self.assertIn(reason, failure)
+                    self.assertIn(f"sh update.sh --repair --prefix {shlex.quote(str(self.prefix))}", failure)
+                self.manage("update", "--repair")
+                self.assertIn("同日诸元未变", self.run_installed())
+                self.assertEqual(state, {path.name: path.read_bytes() for path in (self.base / "state").iterdir()})
+                (archive,) = self.base.parent.glob("daily-fortune-preserved-*")
+                self.assertEqual({path.read_bytes() for path in archive.joinpath("app").rglob("*.py")}, damaged)
+                self.manage("update")
+                self.manage("uninstall")
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_repair_that_cannot_finish_changes_nothing(self):
+        def snapshot():
+            return {path: path.read_bytes() for path in self.prefix.rglob("*") if path.is_file()}
+
+        self.manage("install")
+        (module,) = self.base.glob("app/releases/*/daily_fortune/engine.py")
+        module.write_bytes(module.read_bytes() + b"# my edit\n")
+        before = snapshot()
+        # A second command of the same name on PATH makes a fresh installation impossible.
+        other = self.root / "other bin"
+        other.mkdir()
+        (other / "今日运势").write_text("#!/bin/sh\n", encoding="utf-8")
+        (other / "今日运势").chmod(0o755)
+        failure = self.manage(
+            "update", "--repair", success=False, env=dict(self.env, PATH=f"{other}{os.pathsep}{self.env['PATH']}"),
+        )
+        self.assertIn("PATH 已有同名命令", failure.stderr)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(list(self.base.parent.glob("daily-fortune-preserved-*")), [])
+
+        self.launcher.write_text("#!/bin/sh\necho my own command\n", encoding="utf-8")
+        before = snapshot()
+        self.assertIn("不是由安装器生成", self.manage("update", "--repair", success=False).stderr)
+        self.assertEqual(snapshot(), before)
+
+        misuse = subprocess.run(
+            [sys.executable, "-I", "-B", str(MANAGER), "uninstall", "--repair", "--prefix", str(self.prefix)],
+            capture_output=True, text=True, env=self.env,
+        )
+        self.assertEqual(misuse.returncode, 2)
+        self.assertEqual(snapshot(), before)
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_ctrl_c_during_switch_restores_and_exits_as_interrupted(self):
@@ -6272,11 +6363,11 @@ raise SystemExit(manage_install.main())
             **manage_install.read_receipt(receipt),
             **{key: manage_install.digest(raw) for key, raw in manage_install.application_payloads().items()},
         }))
-        self.assertIn("FileNotFoundError", resume().stderr)
+        self.assertIn("程序文件缺失或不完整", resume().stderr)
         receipt.write_bytes(original)
         with (entry.parent / "daily_fortune/cli.py").open("a", encoding="utf-8") as stream:
             stream.write("\n# modified\n")
-        self.assertIn("FileNotFoundError", resume().stderr)
+        self.assertIn("程序文件缺失或不完整", resume().stderr)
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_update_from_previous_release_keeps_app_available_at_every_switch_step(self):

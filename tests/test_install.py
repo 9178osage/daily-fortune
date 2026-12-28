@@ -202,6 +202,45 @@ raise SystemExit(manage_install.main())
                 self.manage("uninstall")
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_old_backups_are_pruned_unless_the_user_changed_them(self):
+        self.manage("install")
+        payloads = manage_install._source_payloads()
+        original = payloads["daily_fortune/__init__.py"]
+        created: list[Path] = []
+        for number in range(manage_install.BACKUPS_KEPT + 2):
+            payloads["daily_fortune/__init__.py"] = original + f"\n# build {number}\n".encode()
+            with patch.dict(os.environ, self.env), \
+                    patch.object(manage_install, "_source_payloads", return_value=payloads), \
+                    redirect_stdout(io.StringIO()):
+                manage_install.update(manage_install.prefix_path(self.prefix))
+            (backup,) = set(self.base.parent.glob("daily-fortune-backup-*")) - set(created)
+            created.append(backup)
+            if number == 0:
+                (backup / "my-note.txt").write_text("keep", encoding="utf-8")
+        self.assertEqual(
+            sorted(self.base.parent.glob("daily-fortune-backup-*")),
+            sorted([created[0], *created[-manage_install.BACKUPS_KEPT:]]),
+        )
+        self.assertEqual((created[0] / "my-note.txt").read_text(encoding="utf-8"), "keep")
+        self.assertIn("今日运势", self.run_installed("--version"))
+        report = self.manage("uninstall").stdout
+        for backup in (created[0], *created[-manage_install.BACKUPS_KEPT:]):
+            self.assertIn(str(manage_install.prefix_path(backup)), report)
+
+    @unittest.skipUnless(sys.platform == "darwin", "安装器使用 macOS 排他改名")
+    def test_uninstall_and_failed_install_leave_no_launcher_copy(self):
+        self.manage("install", success=False, env=dict(self.env, PYTHON="/usr/bin/false"))
+        self.assertFalse(self.prefix.exists())
+        self.manage("install")
+        report = self.manage("uninstall")
+        self.assertEqual(report.stderr, "")
+        self.assertNotIn("手动删除", report.stdout)
+        self.assertEqual(
+            sorted(path.relative_to(self.prefix).as_posix() for path in self.prefix.rglob("*")),
+            ["bin", "share", "share/daily-fortune", "share/daily-fortune/state"],
+        )
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_ctrl_c_during_switch_restores_and_exits_as_interrupted(self):
         self.manage("install")
         payloads = manage_install._source_payloads()

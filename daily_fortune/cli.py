@@ -32,7 +32,8 @@ class Parser(argparse.ArgumentParser):
 
     def exit(self, status=0, message=None):
         # Help and version can leave stdout buffered when argparse exits.
-        sys.stdout.flush()
+        if sys.stdout is not None:
+            sys.stdout.flush()
         if message:
             self._print_message(message, sys.stderr)
             sys.stderr.flush()
@@ -87,6 +88,9 @@ def _report_error(message, status):
 
 
 def main(argv=None):
+    # Python sets a standard stream to None when its descriptor is already closed.
+    if sys.stderr is None:
+        _silence_stream("stderr")
     # Apply to help/version and argument errors as well as the report body.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -101,6 +105,8 @@ def main(argv=None):
     parser.add_argument("--date", type=parse_date, metavar="YYYY-MM-DD", help="查看指定日期的模拟运势")
     try:
         args = parser.parse_args(argv)
+        if sys.stdout is None:
+            return _report_error("今日运势：无法输出报告：标准输出已关闭。", 1)
         day = args.date or date.today()
         directory = state_directory()
         identity = load_identity(directory)
@@ -125,7 +131,8 @@ def main(argv=None):
                     output = render_compact(summarize(day, identity), width, color=color, plain=args.plain)
                 sys.stdout.write(output)
                 sys.stdout.flush()
-            if tty and sys.stdin.isatty() and not (args.date or args.full or args.plain):
+            interactive = tty and sys.stdin is not None and sys.stdin.isatty()
+            if interactive and not (args.date or args.full or args.plain):
                 if hasattr(sys.stdin, "reconfigure"):
                     sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
                 show_followups(day, identity, color=color, emoji=emoji)

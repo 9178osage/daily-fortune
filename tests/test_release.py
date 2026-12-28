@@ -331,5 +331,43 @@ class ReleaseTests(unittest.TestCase):
             thread.join(timeout=5)
 
 
+    def test_dropped_connection_is_reported_as_incomplete_and_resumes(self):
+        body = b"release archive " * 4096
+        half = len(body) // 2
+        starts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                start = int(self.headers.get("Range", "bytes=0-")[len("bytes="):-1])
+                starts.append(start)
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(body) - start))
+                self.end_headers()
+                self.wfile.write(body[start:] if start else body[:half])
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory(prefix="fortune-download-") as directory:
+            output = Path(directory) / "release.zip"
+            command = [
+                f"http://127.0.0.1:{server.server_port}/release.zip", str(output),
+                "--sha256", hashlib.sha256(body).hexdigest(),
+            ]
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(download_main(command), 1)
+            self.assertIn(f"下载中断，还差 {len(body) - half} 字节", errors.getvalue())
+            self.assertNotIn("校验失败", errors.getvalue())
+            self.assertFalse(output.exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(download_main(command), 0)
+            self.assertEqual(output.read_bytes(), body)
+        self.assertEqual(starts, [0, half])
+
 if __name__ == "__main__":
     unittest.main()

@@ -4562,6 +4562,40 @@ raise SystemExit(manage_install.main())
         self.assertEqual(restored.stat().st_mode & 0o777, 0o775)
         self.assertEqual(acl_bytes(restored), original_acl)
 
+    def test_copy_skips_os_stamped_provenance_but_keeps_user_xattrs(self):
+        # macOS accepts writes to com.apple.provenance and silently keeps its own value,
+        # so files installed by one app used to be impossible to copy from another.
+        provenance = b"com.apple.provenance"
+        stored = {
+            "source": {provenance: b"installed-by-another-app", b"user.note": b"keep me"},
+            "target": {provenance: b"stamped-by-this-app"},
+        }
+
+        def listxattr(arg, buffer, size, options):
+            names = b"".join(name + b"\0" for name in stored[arg])
+            if buffer is not None:
+                buffer.raw = names
+            return len(names)
+
+        def getxattr(arg, name, buffer, size, position, options):
+            value = stored[arg][name]
+            if buffer is not None:
+                buffer.raw = value
+            return len(value)
+
+        def setxattr(arg, name, buffer, size, position, options):
+            if name != provenance:
+                stored[arg][name] = buffer.raw[:size]
+            return 0
+
+        manage_install._copy_darwin_xattrs(
+            listxattr, getxattr, setxattr, "source", "target", Path("source"), Path("target"), 0,
+        )
+        self.assertEqual(
+            stored["target"],
+            {provenance: b"stamped-by-this-app", b"user.note": b"keep me"},
+        )
+
     def test_windows_launcher_runs_bound_python_once(self):
         python = self.root / "Python 3.11 & 100%.exe"
         with patch.object(manage_install, "WINDOWS", True), \

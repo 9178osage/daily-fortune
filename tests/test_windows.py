@@ -115,6 +115,18 @@ raise SystemExit(manage_install.main())
         fixture = self.external_directory / "旧版 源码"
         with ZipFile(WINDOWS_FIXTURE) as archive:
             archive.extractall(fixture)
+        # Python 3.14+ eagerly validates % formatting inside argparse help strings;
+        # the frozen 1.6.0 installer only sets up the legacy tree, so escape its
+        # unescaped %LOCALAPPDATA% help literal without changing what it installs.
+        installer = fixture / "scripts" / "manage_install.py"
+        script = installer.read_text(encoding="utf-8")
+        patched = script.replace(
+            'r"%LOCALAPPDATA%\\daily-fortune"',
+            'r"%%LOCALAPPDATA%%\\daily-fortune"',
+            1,
+        )
+        self.assertNotEqual(patched, script)
+        installer.write_text(patched, encoding="utf-8")
         return fixture
 
     def test_default_install_update_and_reinstall(self):

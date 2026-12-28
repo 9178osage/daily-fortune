@@ -21,11 +21,15 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from daily_fortune import __version__
 from scripts import manage_install
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGER = ROOT / "scripts/manage_install.py"
 MACOS_FIXTURE = ROOT / "tests/fixtures/daily-fortune-1.5.0-macos.zip"
+NEXT_VERSION = "99.0.0"
+CURRENT = f"今日运势 {__version__}"
+NEXT = f"今日运势 {NEXT_VERSION}"
 
 
 class InstallTests(unittest.TestCase):
@@ -6529,7 +6533,7 @@ raise SystemExit(code)
             self.assertIn("render.py", rejected.stderr)
             self.assertEqual(module.read_bytes(), edited)
             self.assertEqual(receipt.read_bytes(), current)
-            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+            self.assertEqual(self.run_installed("--version").strip(), CURRENT)
         module.write_bytes(original)
         self.manage("uninstall")
         self.assertFalse(package.parent.exists())
@@ -7159,8 +7163,8 @@ print(f"MAIN_EXCHANGES={exchanges.count(app_main)}")
 print(f"LAUNCHER_EXCHANGES={exchanges.count(launcher)}")
 raise SystemExit(code)
 """
-        expected_v1 = "今日运势 1.6.1"
-        # A. Real 1.5.0 -> 1.6.1 with ENOTSUP.
+        expected_v1 = CURRENT
+        # A. Real 1.5.0 -> current with ENOTSUP.
         self.prefix = self.root / "zero-downtime-150-to-161"
         self.install_previous_release()
         upd_150 = subprocess.run(
@@ -7181,10 +7185,10 @@ raise SystemExit(code)
         self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
         self.manage("uninstall")
 
-        # B. Real 1.6.1 -> 1.6.2 (launcher unchanged AND launcher replaced).
+        # B. Real current -> next (launcher unchanged AND launcher replaced).
         source_162 = self._copy_source_tree(self.root / "source-162")
         (source_162 / "daily_fortune/__init__.py").write_text(
-            (ROOT / "daily_fortune/__init__.py").read_text(encoding="utf-8").replace("1.6.1", "1.6.2"),
+            (ROOT / "daily_fortune/__init__.py").read_text(encoding="utf-8").replace(__version__, NEXT_VERSION),
             encoding="utf-8",
         )
         alt_python_1 = self.root / "alt-python-1"
@@ -7200,7 +7204,7 @@ raise SystemExit(code)
                 upd_162 = subprocess.run(
                     [
                         sys.executable, "-B", "-c", probe_driver,
-                        expected_v1, "今日运势 1.6.2",
+                        expected_v1, NEXT,
                         "update", "--prefix", str(self.prefix),
                     ],
                     cwd=source_162, env=env_update, text=True, capture_output=True, timeout=60,
@@ -7210,10 +7214,10 @@ raise SystemExit(code)
                 self.assertIn(expected_probes, upd_162.stdout)
                 self.assertIn("MAIN_EXCHANGES=0", upd_162.stdout)
                 self.assertIn(f"LAUNCHER_EXCHANGES={int(launcher_changes)}", upd_162.stdout)
-                self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.2")
+                self.assertEqual(self.run_installed("--version").strip(), NEXT)
                 self.manage("uninstall")
 
-        # Crash inside the receipt.json hand-off gap on 1.6.1 -> 1.6.2 under ENOTSUP:
+        # Crash inside the receipt.json hand-off gap on current -> next under ENOTSUP:
         # external launcher invocations must still succeed BEFORE recovery runs.
         self.prefix = self.root / "zero-downtime-receipt-gap-crash"
         self.manage("install", env=dict(self.env, PYTHON=str(alt_python_1)))
@@ -7251,14 +7255,14 @@ raise SystemExit(manage_install.main())
             env=dict(self.env, PYTHON=str(alt_python_1)), text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(during_gap.returncode, 0, during_gap.stdout + during_gap.stderr)
-        self.assertEqual(during_gap.stdout, "今日运势 1.6.2\n")
+        self.assertEqual(during_gap.stdout, NEXT + "\n")
         recovered_162 = self.manage("update", manager=source_162 / "scripts/manage_install.py", env=dict(self.env, PYTHON=str(alt_python_1)))
         self.assertIn("已恢复上次未完成", recovered_162.stdout)
         self.assertIn("更新完成", recovered_162.stdout)
-        self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.2")
+        self.assertEqual(self.run_installed("--version").strip(), NEXT)
         self.manage("uninstall")
 
-        # C. Windows layout simulation: 1.6.0 fixture -> 1.6.1 -> 1.6.2.
+        # C. Windows layout simulation: 1.6.0 fixture -> current -> next.
         win_fixture = self.root / "win-160-fixture"
         with ZipFile(ROOT / "tests/fixtures/daily-fortune-1.6.0-windows.zip") as archive:
             archive.extractall(win_fixture)
@@ -7381,7 +7385,7 @@ raise SystemExit(manage_install.main())
 
                 with patch.object(sys, "executable", str(alt_python_2)):
                     check_win_update(ROOT, "今日运势 1.6.0", expected_v1, [win_cmd, win_main])
-                    check_win_update(source_162, expected_v1, "今日运势 1.6.2", [])
+                    check_win_update(source_162, expected_v1, NEXT, [])
                 with redirect_stdout(io.StringIO()):
                     manage_install.uninstall(win_prefix)
 
@@ -7389,7 +7393,7 @@ raise SystemExit(manage_install.main())
     def test_in_flight_cli_keeps_single_generation_across_update_and_rollback(self):
         source_v2 = self._copy_source_tree(self.root / "in-flight-source-v2")
         (source_v2 / "daily_fortune/__init__.py").write_text(
-            (ROOT / "daily_fortune/__init__.py").read_text(encoding="utf-8").replace("1.6.1", "1.6.2"),
+            (ROOT / "daily_fortune/__init__.py").read_text(encoding="utf-8").replace(__version__, NEXT_VERSION),
             encoding="utf-8",
         )
         (source_v2 / "daily_fortune/content.py").write_text(
@@ -7488,9 +7492,9 @@ runpy.run_path(script_path, run_name="__main__")
                 time.sleep(0.01)
             raise AssertionError(f"timed out waiting for pause flag {flag}")
 
-        golden_v1_ver = "今日运势 1.6.1\n"
+        golden_v1_ver = CURRENT + "\n"
 
-        # 1a. Forward 1.6.1 -> 1.6.2 paused mid-import after engine, before render.
+        # 1a. Forward current -> next paused mid-import after engine, before render.
         self.prefix = self.root / "in-flight-forward-snapshot"
         self.manage("install", env=shim_env)
         expected_1a_v1 = subprocess.check_output(
@@ -7506,7 +7510,7 @@ runpy.run_path(script_path, run_name="__main__")
         )
         try:
             state_1a = wait_for_pause(paused_1a)
-            self.assertEqual(state_1a["version"], "1.6.1")
+            self.assertEqual(state_1a["version"], __version__)
             self.assertTrue(state_1a["engine_loaded"])
             self.assertFalse(state_1a["render_loaded"])
             self.manage("update", manager=v2_manager, env=shim_env)
@@ -7528,7 +7532,7 @@ runpy.run_path(script_path, run_name="__main__")
             proc_1a.communicate()
         self.manage("uninstall", env=shim_env)
 
-        # 1b. Forward 1.6.1 -> 1.6.2 paused inside app/main.py trampoline before dispatch.
+        # 1b. Forward current -> next paused inside app/main.py trampoline before dispatch.
         self.prefix = self.root / "in-flight-forward-trampoline"
         self.manage("install", env=shim_env)
         expected_1b_v1 = subprocess.check_output(
@@ -7564,7 +7568,7 @@ runpy.run_path(script_path, run_name="__main__")
             proc_1b.communicate()
         self.manage("uninstall", env=shim_env)
 
-        # 2. Rollback 1.5.0 -> 1.6.1 (EIO archiving backup): both --version and --full survive rollback.
+        # 2. Rollback 1.5.0 -> current (EIO archiving backup): both --version and --full survive rollback.
         self.prefix = self.root / "in-flight-rollback"
         self.install_previous_release()
         self.run_installed("--plain")
@@ -7597,7 +7601,7 @@ runpy.run_path(script_path, run_name="__main__")
                     )
                     rb_procs.append(proc)
                     st = wait_for_pause(p_file)
-                    self.assertEqual(st["version"], "1.6.1")
+                    self.assertEqual(st["version"], __version__)
                     self.assertFalse(st["render_loaded"])
                 raise OSError(errno.EIO, "isolated one-time backup failure")
             return orig_retire(prefix, pending, *args, **kwargs)
@@ -7660,7 +7664,7 @@ runpy.run_path(script_path, run_name="__main__")
             self.manage("update", env=shim_env)
             self.assertEqual(self.run_installed("--version"), golden_v1_ver)
             self.manage("update", manager=v2_manager, env=shim_env)
-            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.2")
+            self.assertEqual(self.run_installed("--version").strip(), NEXT)
             self.assertTrue(os.path.samestat(old_render_stat, old_render.stat()))
             resume_hist_a.write_text("go", encoding="utf-8")
             out_a, err_a = proc_hist_a.communicate(timeout=15)
@@ -7934,7 +7938,7 @@ def check_cli(stage: str) -> None:
     global probes
     proc = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"incompatible runtime at {{stage}}: {{proc.stderr}}"
-    expected = "今日运势 1.6.1" if app_main in exchanged else "今日运势 1.5.0"
+    expected = {CURRENT!r} if app_main in exchanged else "今日运势 1.5.0"
     assert proc.stdout.strip() == expected, f"wrong version at {{stage}}: {{proc.stdout}}"
     probes += 1
 
@@ -7975,7 +7979,7 @@ raise SystemExit(rc)
                 )
                 self.assertEqual(fwd.returncode, 0, fwd.stdout + fwd.stderr)
                 self.assertRegex(fwd.stdout, r"PROBES=18\b")
-                self.assertIn("今日运势 1.6.1", self.run_installed("--version"))
+                self.assertIn(CURRENT, self.run_installed("--version"))
                 self.manage("uninstall")
 
         # Rollback after both LAUNCHER and app/main.py switched also keeps every boundary runnable.
@@ -8024,7 +8028,7 @@ raise SystemExit(manage_install.main())
                     cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
                 )
                 self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
-                self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                 rb_probe = """
 import errno
 import subprocess
@@ -8905,7 +8909,7 @@ raise SystemExit(manage_install.main())
             cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
         )
         self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
-        self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+        self.assertEqual(self.run_installed("--version").strip(), CURRENT)
         retried = self.manage("update", success=False)
         self.assertIn("外部修改", retried.stderr)
         self.assertTrue(main_path.read_bytes().endswith(handoff_note))
@@ -9220,7 +9224,7 @@ raise SystemExit(manage_install.main())
                     sorted(p.name for p in (self.prefix / "bin").iterdir()),
                     ["user-custom-tool", self.launcher.name],
                 )
-                self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                 self.manage("uninstall")
                 self.assertEqual([p.name for p in (self.prefix / "bin").iterdir()], ["user-custom-tool"])
                 self.assertEqual(user_tool.read_bytes(), user_tool_bytes)
@@ -9484,7 +9488,7 @@ raise SystemExit(manage_install.main())
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     self.assertIn("已恢复上次未完成", res.stdout)
                     self.assertIn("更新完成", res.stdout)
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 else:
                     self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
@@ -9778,7 +9782,7 @@ raise SystemExit(manage_install.main())
                 cwd=ROOT, env=self.env, text=True, capture_output=True, timeout=30,
             )
             self.assertEqual(crashed.returncode, 73, crashed.stdout + crashed.stderr)
-            self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+            self.assertEqual(self.run_installed("--version").strip(), CURRENT)
 
         note = b"\n# open fd note after publish before crash\n"
         for action in ("install", "update", "uninstall"):
@@ -9806,7 +9810,7 @@ raise SystemExit(manage_install.main())
                 else:
                     done = self.manage("update")
                     self.assertIn("更新完成", done.stdout)
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
@@ -9846,7 +9850,7 @@ raise SystemExit(manage_install.main())
                 else:
                     done = self.manage("update")
                     self.assertIn("更新完成", done.stdout)
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 self.assertEqual(archived_main.read_bytes(), orig_old_main + note_a)
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
@@ -10462,13 +10466,13 @@ raise SystemExit(manage_install.main())
                     self.assertTrue(self.launcher.is_file())
                     self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
                     self.manage("update")
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 elif action == "update":
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                     self.assertIn("更新完成", res.stdout)
                     self.assertTrue(self.launcher.is_file())
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 else:
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -10580,12 +10584,12 @@ raise SystemExit(manage_install.main())
                     self.assertEqual(res2.returncode, 1, res2.stdout + res2.stderr)
                     self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.5.0")
                     self.manage("update")
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 elif action == "update":
                     self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
                     self.assertIn("更新完成", res2.stdout)
-                    self.assertEqual(self.run_installed("--version").strip(), "今日运势 1.6.1")
+                    self.assertEqual(self.run_installed("--version").strip(), CURRENT)
                     self.manage("uninstall")
                 else:
                     self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)

@@ -42,6 +42,7 @@ LOCK_NAME = ".install.lock"
 BACKUPS = "backups"
 PRESERVED_DIR = "preserved"
 BACKUP_PREFIX = "daily-fortune-backup-"
+BACKUPS_KEPT = 3
 PRESERVED_PREFIX = "daily-fortune-preserved-"
 BIN_BACKUPS_DIR = ".daily-fortune-backups"
 BIN_PRESERVED_DIR = ".daily-fortune-preserved"
@@ -93,6 +94,7 @@ STAGING = ".daily-fortune-staging"
 JOURNAL = "journal.json"
 HEX32_NAME = re.compile(r"[0-9a-f]{32}\Z")
 PRESERVED_UUID_NAME = re.compile(re.escape(PRESERVED_PREFIX) + r"[0-9a-f]{32}\Z")
+BACKUP_UUID_NAME = re.compile(re.escape(BACKUP_PREFIX) + r"(?P<id>[0-9a-f]{32})\Z")
 UNLINK_PRESERVED_UUID_NAME = re.compile(
     re.escape(UNLINK_PRESERVED_PREFIX) + r"[0-9a-f]{32}\Z"
 )
@@ -636,12 +638,12 @@ def _write_committed_marker(
     _write_atomic_marker(marker, committed.to_dict(), replace_existing=replace_existing and marker_exists)
 
 
-def _remove_owned_record(path: Path) -> None:
-    """Remove a validated record that only the installer ever writes.
+def _remove_owned_file(path: Path) -> None:
+    """Remove a verified file that belongs to the installer alone.
 
     The quarantine used for user-editable files can leave its directory behind
     when interrupted. Inside the installation directory that leftover would
-    make every later run stop, so these records are unlinked in one step.
+    make every later run stop, so these files are unlinked in one step.
     """
     path.unlink()
     _fsync_dir_required(path.parent)
@@ -661,7 +663,7 @@ def _remove_verified_json_marker(
     if read_json(marker, label) != expected_payload:
         raise InstallError("{}校验失败或无法清理：{}".format(label, marker))
     try:
-        _remove_owned_record(marker)
+        _remove_owned_file(marker)
     except OSError as error:
         raise InstallError("{}校验失败或无法清理：{}（{}）".format(label, marker, error)) from error
 
@@ -879,9 +881,34 @@ def _print_install_complete(prefix: Path) -> None:
     print("卸载：在源码目录执行 sh uninstall.sh --prefix {}（保留用户标识）。".format(shlex.quote(str(prefix))))
 
 
+def _remaining_archives(prefix: Path) -> list[Path]:
+    """List backups and archives that uninstalling leaves in place."""
+    bin_dir = prefix / LAUNCHER.parent
+    found = [
+        directory
+        for directory in (
+            prefix / BASE / PRESERVED_DIR,
+            *(parent / name for parent in (prefix, bin_dir) for name in (BIN_BACKUPS_DIR, BIN_PRESERVED_DIR)),
+        )
+        if exists(directory) and any(directory.iterdir())
+    ]
+    parent = prefix / BACKUPS if WINDOWS else (prefix / BASE).parent
+    if exists(parent):
+        found.extend(
+            entry for entry in sorted(parent.iterdir()) if entry.name.startswith((BACKUP_PREFIX, PRESERVED_PREFIX))
+        )
+    return found
+
+
 def _print_uninstall_complete(prefix: Path) -> None:
     print("卸载完成。已保留用户数据：{}".format(prefix / STATE))
     print("保留该目录可在重新安装后延续同一用户的每日结果；本工具不会自动删除它。")
+    with suppress(OSError):
+        remaining = _remaining_archives(prefix)
+        if remaining:
+            print("以下旧版备份和归档也未删除，确认不再需要后可手动删除：")
+            for path in remaining:
+                print("  {}".format(path))
 
 
 def _expected_install_files(prefix: Path) -> dict[str, str]:
@@ -4831,6 +4858,8 @@ def _cleanup_registered_bin_file_detailed(
     prefix: Path,
     rel_path: str,
     candidate_hashes: list[str],
+    *,
+    keep_last_name: bool = True,
 ) -> _BinCleanupOutcome:
     target = prefix / rel_path
     if not exists(target):
@@ -4852,6 +4881,15 @@ def _cleanup_registered_bin_file_detailed(
     if actual_hash not in candidate_hashes:
         print("暂存启动器含未验证内容或无法删除，已保留原文件：{}".format(target), file=sys.stderr)
         return _BinCleanupOutcome(status="unverified", rel_path=rel_path, issue=rel_path)
+    if not keep_last_name:
+        try:
+            _remove_owned_file(target)
+        except (OSError, InstallError) as error:
+            if exists(target):
+                return _BinCleanupOutcome(
+                    status="unlink_failed", rel_path=rel_path, issue=str(error), matched_hash=actual_hash,
+                )
+        return _BinCleanupOutcome(status="cleaned", rel_path=rel_path)
     item = _VerifiedFile(
         rel=rel_path,
         rel_path=Path(rel_path),
@@ -4892,6 +4930,9 @@ def _cleanup_staged_launcher(
     launcher_key = LAUNCHER.as_posix()
     old_launcher_hash = journal.old_files[launcher_key] if journal.old_files is not None else None
     new_launcher_hash = journal.new_files[launcher_key] if journal.new_files is not None else None
+    # Someone may still be saving the launcher an update replaces. Uninstalling, or
+    # undoing a first install, deliberately removes an unmodified one for good.
+    updating = journal.old_files is not None and journal.new_files is not None
     candidate_hashes: list[str] = []
     if archive_old_on_commit:
         if new_launcher_hash is not None and new_launcher_hash != old_launcher_hash:
@@ -4935,7 +4976,9 @@ def _cleanup_staged_launcher(
                 print("暂存启动器含未验证内容或无法删除，已保留原文件：{}".format(target), file=sys.stderr)
                 issues.append(rel_path)
             continue
-        outcome = _cleanup_registered_bin_file_detailed(prefix, rel_path, candidate_hashes)
+        outcome = _cleanup_registered_bin_file_detailed(
+            prefix, rel_path, candidate_hashes, keep_last_name=updating,
+        )
         if outcome.status == "unlink_failed":
             if record_retry and outcome.matched_hash is not None:
                 record = _write_bin_cleanup_record(prefix, rel_path, outcome.matched_hash)
@@ -5320,7 +5363,7 @@ def _cleanup_stale_staging(prefix: Path) -> _StaleCleanupReport:
                 )
                 continue
             try:
-                _remove_owned_record(entry)
+                _remove_owned_file(entry)
             except (OSError, InstallError) as error:
                 _preserve_unverified_directory(prefix, entry, "暂存启动器清理记录删除失败（{}）".format(error))
         elif entry.name.startswith(CLEANUP_PREFIX):
@@ -8696,6 +8739,42 @@ def update(prefix):
     launcher_archive = _find_launcher_archive(prefix, backup_id)
     if launcher_archive is not None:
         print("原启动器同卷归档：{}".format(launcher_archive))
+    with suppress(OSError):
+        _prune_backups(prefix)
+
+
+def _prune_backups(prefix: Path) -> None:
+    """Delete all but the newest backups.
+
+    A backup is removed only while it still matches its own record, so anything
+    a user changed or added inside one is kept.
+    """
+    backups: list[tuple[int, Path, str]] = []
+    for entry in backup_directory(prefix).iterdir():
+        match = BACKUP_UUID_NAME.fullmatch(entry.name)
+        if match is not None:
+            info = entry.lstat()
+            if stat.S_ISDIR(info.st_mode) and not reparse_point(info):
+                backups.append((info.st_mtime_ns, entry, match.group("id")))
+    backups.sort(reverse=True)
+    removed = 0
+    for _, backup, backup_id in backups[BACKUPS_KEPT:]:
+        try:
+            journal = _parse_journal(backup)
+            inspection = _verified_cleanup_subset(backup, journal, root_label=backup.name)
+            if inspection.unknown or _delete_verified_tree(backup, inspection):
+                continue
+            launcher = _find_launcher_archive(prefix, backup_id)
+            if launcher is not None and journal.old_files is not None and _matches_file_digest(
+                launcher, journal.old_files[LAUNCHER.as_posix()],
+            ):
+                _remove_owned_file(launcher)
+                _cleanup_empty_launcher_archive_dirs(prefix, backup_id)
+        except (OSError, InstallError):
+            continue
+        removed += 1
+    if removed:
+        print("已清理 {} 份较早的备份，保留最近 {} 份。".format(removed, BACKUPS_KEPT))
 
 
 def default_prefix():

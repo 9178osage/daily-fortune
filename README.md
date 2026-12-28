@@ -22,7 +22,7 @@
 
 1. **安装 Python 3.11 或更高版本**：[下载 Python](https://www.python.org/downloads/)（安装后可在终端输入 `python3 --version` 或 `py -3 --version` 确认）。
 2. **获取代码（任选一种方式）**：
-   - **直接下载 ZIP（推荐）**：到 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases/latest) 下载带版本号的 `daily-fortune-vX.Y.Z.zip` 并解压（也可直接点击顶部的源码 ZIP）。
+   - **直接下载 ZIP（推荐）**：下载[最新源码 ZIP](https://github.com/9178osage/daily-fortune/archive/refs/heads/main.zip) 并解压。如果 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases) 已有带版本号的 `daily-fortune-vX.Y.Z.zip`，优先用它，还可以[校验完整性](#更多说明)。
    - **用 Git 克隆**：
      ```sh
      git clone https://github.com/9178osage/daily-fortune.git
@@ -159,18 +159,34 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-> **数据不会丢**：更新和卸载都会保留你的本地匿名标识和抽签记录（macOS 位于 `~/.local/share/daily-fortune/state/`，Windows 位于 `%LOCALAPPDATA%\daily-fortune\state`）。
+### 修复安装
+
+如果更新或卸载提示程序文件缺失、已改动，或含有未知文件，在源码目录运行：
+
+```sh
+# macOS
+sh update.sh --repair
+```
+
+```powershell
+# Windows
+powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Repair
+```
+
+脚本会先尝试常规更新。无法继续时，它把现有程序文件整体移到归档目录并打印路径，再重新安装；如果重装失败，会把文件原样放回。
+
+> **数据不会丢**：更新、修复和卸载都会保留你的本地匿名标识和抽签记录（macOS 位于 `~/.local/share/daily-fortune/state/`，Windows 位于 `%LOCALAPPDATA%\daily-fortune\state`）。
 
 <details>
 <summary>升级机制、自定义目录与异常恢复说明</summary>
 
 - **自定义安装目录**：macOS 支持 `--prefix <目录>`，Windows 支持 `-Prefix <目录>`；安装、更新、卸载三次操作需传入同一个目录。
-- **macOS 指定 Python**：可用 `PYTHON=/绝对路径/python3 sh install.sh` 指定解释器。启动器保留可更新的符号链接入口；若当前绑定的 Python 失效，直接运行 `sh update.sh` 会自动用当前 Python 重写启动器，也可显式运行 `PYTHON=/新路径/python3 sh update.sh`。
+- **macOS 指定 Python**：可用 `PYTHON=/绝对路径/python3 sh install.sh` 指定解释器。启动器保留可更新的符号链接入口；若当前绑定的 Python 失效，直接运行 `sh update.sh` 会自动用当前 Python 重写启动器，也可显式运行 `PYTHON=/新路径/python3 sh update.sh`。在虚拟环境中安装或更新时，启动器会绑定创建该环境的基础 Python，之后删除虚拟环境不影响使用。
 - **更新期间连续可用**：使用本版更新脚本时，旧版迁移和更换 Python 解释器都无需暂停抽签。更新会先校验文件并准备好新版本，再原子切换启动器和 `app/main.py`；回滚时会先恢复旧入口再恢复旧启动器。
   - 从旧平铺布局迁移时，新命令会切换到 `app/releases`，原有的 `app/daily_fortune` 会保留至卸载并由新版清单逐文件校验，请勿手动删除，后续维护请使用本版或更新的脚本；全新安装只保存版本目录。
   - macOS 优先交换文件名（在支持内容交换的 HFS+ 上同样可连续切换），Windows 使用系统带备份文件替换操作；若文件系统不支持所需操作，更新会中止并提示原因，保留原安装目录供核对后重试。
   - 连续可用的前提是原命令和所需解释器正常运行，且没有其他程序改写或锁定受管文件；升级期间已启动的旧进程仍受其 Python 版本兼容性限制。
-- **中断恢复与冲突保护**：如果更新或卸载在中途被终止，直接用当前或更新版本的维护脚本重试即可，脚本会自动先恢复上次未完成的切换。遇到手动修改过受管文件或未知文件时，维护脚本会停止并保留备份，不会静默覆盖；若恢复清理涉及启动器最后一份保护名，会在当前卷保留目录下建立 `daily-fortune-unlink-preserved-*` 持久副本并记录路径，若提示前中断会在下次维护重新提示。旧版备份保存在安装目录的 `backups` 下（Windows）或更新完成时打印的备份目录（macOS）。
+- **中断恢复与冲突保护**：如果更新或卸载在中途被终止，直接用当前或更新版本的维护脚本重试即可，脚本会自动先恢复上次未完成的切换。遇到手动修改过受管文件或未知文件时，维护脚本会停止并保留备份，不会静默覆盖（Finder 或资源管理器生成的 `.DS_Store`、`Thumbs.db`、`desktop.ini` 会自动清理）；若恢复清理涉及启动器最后一份保护名，会在当前卷保留目录下建立 `daily-fortune-unlink-preserved-*` 持久副本并记录路径，若提示前中断会在下次维护重新提示。旧版备份保存在安装目录的 `backups` 下（Windows）或更新完成时打印的备份目录（macOS），只保留最近 3 份；你改动过的备份不会自动删除。卸载时会列出仍保留的备份和归档。
 
 </details>
 
@@ -181,7 +197,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 <details>
 <summary>下载校验（SHA-256）与断点续传</summary>
 
-从 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases/latest) 同时下载 `daily-fortune-vX.Y.Z.zip` 和 `SHA256SUMS.txt` 后，可核对文件完整性：
+以下步骤适用于 [GitHub Releases](https://github.com/9178osage/daily-fortune/releases) 上带版本号的发布包，源码 ZIP 没有校验文件。同时下载 `daily-fortune-vX.Y.Z.zip` 和 `SHA256SUMS.txt` 后，可核对文件完整性：
 
 - **macOS / Linux**：
   ```sh
@@ -255,6 +271,12 @@ python -m mypy --no-incremental --platform darwin --exclude 'daily_fortune/_wind
 python -m mypy --no-incremental --platform win32
 python -m ruff check .
 shellcheck --norc -s sh install.sh update.sh uninstall.sh 今日运势
+```
+
+开发依赖写在 `requirements-dev.in` 里。修改后用 [pip-tools](https://pip-tools.readthedocs.io/) 重新生成带哈希的 `requirements-dev.txt`：
+
+```sh
+pip-compile --generate-hashes --strip-extras requirements-dev.in
 ```
 
 **打包发布**

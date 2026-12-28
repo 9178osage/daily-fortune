@@ -105,10 +105,7 @@ STAGED_LAUNCHER_NAME = re.compile(re.escape(STAGED_LAUNCHER_PREFIX) + r"[0-9a-f]
 BIN_CLEANUP_NAME = re.compile(re.escape(BIN_CLEANUP_PREFIX) + r"[0-9a-f]{32}\Z")
 MARKER_TMP_NAME = re.compile(re.escape(MARKER_TMP_PREFIX) + r"[0-9a-f]{32}\Z")
 EVACUATE_APP_NAME = re.compile(r"\.evacuate-[0-9a-f]{32}-app\Z")
-RELEASE_ID_RE = re.compile(r"v-[0-9a-f]{16}\Z")
 INSTALL_SCRIPT = ".\\install.ps1" if WINDOWS else "./install.sh"
-REQUIRED = {LAUNCHER.as_posix(), (APP / "main.py").as_posix(), (APP / "daily_fortune/__init__.py").as_posix()}
-PACKAGE_FILE = re.compile(re.escape((APP / "daily_fortune").as_posix()) + r"/[A-Za-z_][A-Za-z_0-9]*\.py\Z")
 REQUIRED_MODULES = (
     "__init__", "_state", "_windows", "cli", "compact", "content", "draw_memory", "engine",
     "followup", "identity", "render",
@@ -1289,19 +1286,6 @@ def rename_exclusive(source, target):
     _rename_no_replace(source, target)
 
 
-def replace_file(source, target):
-    src_path = Path(source)
-    dst_path = Path(target)
-    src_info = src_path.lstat()
-    if not stat.S_ISREG(src_info.st_mode) or stat.S_ISLNK(src_info.st_mode) or reparse_point(src_info):
-        raise InstallError("替换源文件不是普通文件或为符号链接，已停止：{}".format(src_path))
-    if exists(dst_path):
-        dst_info = dst_path.lstat()
-        if not stat.S_ISREG(dst_info.st_mode) or stat.S_ISLNK(dst_info.st_mode) or reparse_point(dst_info):
-            raise InstallError("替换目标不是普通文件或为符号链接，已停止：{}".format(dst_path))
-    os.replace(src_path, dst_path)
-
-
 def replace_file_with_backup(source, target, backup):
     if sys.platform != "win32":
         raise OSError(errno.ENOSYS, "atomic replace with backup requires Windows")
@@ -1414,20 +1398,6 @@ _XATTR_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
 _SYSTEM_MANAGED_XATTRS = frozenset({b"com.apple.provenance"})
 _ACL_TYPE_EXTENDED = 0x00000100
 _COPYFILE_ACL = 1 << 0
-
-
-def _fsync_dir(directory: Path) -> None:
-    if sys.platform == "win32":
-        return
-    try:
-        dir_fd = os.open(str(directory), os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        with suppress(OSError):
-            os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
 
 
 def _copy_darwin_xattrs(
@@ -4912,14 +4882,6 @@ def _cleanup_registered_bin_file_detailed(
     )
 
 
-def _cleanup_registered_bin_file(
-    prefix: Path,
-    rel_path: str,
-    candidate_hashes: list[str],
-) -> Optional[str]:
-    return _cleanup_registered_bin_file_detailed(prefix, rel_path, candidate_hashes).issue
-
-
 def _cleanup_staged_launcher(
     prefix: Path,
     journal: _Journal,
@@ -5981,7 +5943,7 @@ def _preflight_recovery_ops(
             _check_recovery_endpoint(prefix, pending, first)
             _check_recovery_endpoint(prefix, pending, second)
             continue
-        if kind in {"replace", "replace_launcher", "restore", "restore_edit"}:
+        if kind in {"restore", "restore_edit"}:
             if first not in created:
                 _check_recovery_endpoint(prefix, pending, first)
             if second in vacated:
@@ -5994,7 +5956,7 @@ def _preflight_recovery_ops(
                 if not exists(second.parent) or not os.access(second.parent, os.W_OK | os.X_OK):
                     raise InstallError("恢复所需目录缺少写入或执行权限，已保留暂存目录：{}".format(second.parent))
                 check_removable(second.parent)
-            if (kind == "replace_launcher" or second == prefix / LAUNCHER) and staged_launcher is not None:
+            if second == prefix / LAUNCHER and staged_launcher is not None:
                 staged_path = prefix / staged_launcher
                 if exists(staged_path):
                     _check_recovery_endpoint(prefix, pending, staged_path)
@@ -6207,10 +6169,6 @@ def _execute_recovery_ops(
     *,
     cleanup_root: Path,
     prefix: Optional[Path] = None,
-    staged_launcher: Optional[str] = None,
-    old_launcher_hash: Optional[str] = None,
-    new_launcher_hash: Optional[str] = None,
-    fallback_swap_to_replace: bool = False,
     old_files: Optional[dict[str, str]] = None,
     new_files: Optional[dict[str, str]] = None,
     concurrent_modified: Optional[set[Path]] = None,
@@ -6649,83 +6607,11 @@ def _execute_recovery_ops(
                 restore_versioned_slot(first, second, src_is_edit=(kind == "restore_edit"))
                 continue
             if kind == "swap":
-                try:
-                    rename_swap(first, second)
-                    completed.append((kind, first, second))
-                except OSError as error:
-                    if not fallback_swap_to_replace or error.errno not in _RENAME_SWAP_UNSUPPORTED_ERRNOS:
-                        raise
-                    if exists(second):
-                        replace_file(first, second)
-                        irreversible_replace = True
-                    else:
-                        rename_exclusive(first, second)
-                    completed.append(("replace" if exists(second) else "move", first, second))
+                rename_swap(first, second)
+                completed.append((kind, first, second))
                 continue
             if kind == "rmdir_empty":
                 first.rmdir()
-                completed.append((kind, first, second))
-                continue
-            if kind == "replace":
-                replace_file(first, second)
-                irreversible_replace = True
-                completed.append((kind, first, second))
-                continue
-            if kind == "replace_launcher":
-                try:
-                    replace_file(first, second)
-                    irreversible_replace = True
-                    completed.append((kind, first, second))
-                    continue
-                except OSError as error:
-                    if error.errno != errno.EXDEV:
-                        raise
-                raw = first.read_bytes()
-                expected_hash = digest(raw) if old_launcher_hash is None else old_launcher_hash
-                if digest(raw) != expected_hash:
-                    raise InstallError("文件已改动、缺失或为符号链接：{}".format(first))
-                if prefix is None or staged_launcher is None:
-                    raise InstallError("跨卷恢复启动器缺少已登记的同卷暂存路径：{}".format(second))
-                reg_path = prefix / staged_launcher
-                safe_parent_chain(prefix, reg_path.parent)
-
-                def publish_and_preserve_cross_volume() -> None:
-                    nonlocal irreversible_replace
-                    replace_file(reg_path, second)
-                    irreversible_replace = True
-                    archived_p, was_mod = _preserve_cross_volume_source(
-                        prefix,
-                        cleanup_root,
-                        first,
-                        expected_hash,
-                        LAUNCHER,
-                        external_preserved=external_preserved,
-                    )
-                    if was_mod:
-                        if concurrent_modified is not None:
-                            concurrent_modified.add(second)
-                        raise _ConcurrentModificationError(
-                            "受管文件在更新期间被外部修改，已中止恢复并保留修改：{}".format(archived_p)
-                        )
-                    if preserved_sources is not None:
-                        preserved_sources.append(archived_p)
-
-                if exists(reg_path):
-                    if _matches_file_digest(reg_path, expected_hash):
-                        publish_and_preserve_cross_volume()
-                        completed.append((kind, first, second))
-                        continue
-                    if new_launcher_hash is not None and _matches_file_digest(reg_path, new_launcher_hash):
-                        _unlink_verified_replaced_source(
-                            reg_path,
-                            new_launcher_hash,
-                            reg_path.parent,
-                            prefix=prefix,
-                        )
-                    else:
-                        raise InstallError("暂存启动器含未验证内容，已停止：{}".format(reg_path))
-                _write_copy_with_metadata(first, reg_path, raw)
-                publish_and_preserve_cross_volume()
                 completed.append((kind, first, second))
                 continue
             mkdirs_for_target(second)
@@ -7803,10 +7689,6 @@ def _recover_versioned_update(
             ops,
             cleanup_root=pending,
             prefix=prefix,
-            staged_launcher=journal.staged_launcher,
-            old_launcher_hash=old_files[launcher_key],
-            new_launcher_hash=new_files[launcher_key],
-            fallback_swap_to_replace=True,
             old_files=old_files,
             new_files=new_files,
             concurrent_modified=concurrent_modified,
@@ -8144,10 +8026,6 @@ def _recover_versioned_update(
         ops,
         cleanup_root=pending,
         prefix=prefix,
-        staged_launcher=journal.staged_launcher,
-        old_launcher_hash=old_files[launcher_key],
-        new_launcher_hash=new_files[launcher_key],
-        fallback_swap_to_replace=True,
         old_files=old_files,
         new_files=new_files,
         concurrent_modified=concurrent_modified,
@@ -8472,9 +8350,6 @@ def recover_change(prefix, *, concurrent_abort: bool = False) -> Optional[str]:
             ops,
             cleanup_root=pending,
             prefix=prefix,
-            staged_launcher=journal.staged_launcher,
-            old_launcher_hash=old_files[LAUNCHER.as_posix()],
-            new_launcher_hash=new_files[LAUNCHER.as_posix()] if new_files is not None else None,
             concurrent_modified=legacy_concurrent,
             external_preserved=legacy_external,
             preserved_sources=legacy_preserved,
@@ -8488,9 +8363,6 @@ def recover_change(prefix, *, concurrent_abort: bool = False) -> Optional[str]:
             fallback_ops,
             cleanup_root=pending,
             prefix=prefix,
-            staged_launcher=journal.staged_launcher,
-            old_launcher_hash=old_files[LAUNCHER.as_posix()],
-            new_launcher_hash=new_files[LAUNCHER.as_posix()] if new_files is not None else None,
             concurrent_modified=legacy_concurrent,
             external_preserved=legacy_external,
             preserved_sources=legacy_preserved,

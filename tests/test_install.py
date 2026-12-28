@@ -166,7 +166,6 @@ raise SystemExit(manage_install.main())
                 payloads["daily_fortune/__init__.py"] += b"\n# Different staged source\n"
                 old_receipt = (self.base / "receipt.json").read_bytes()
                 rename = manage_install.rename_exclusive
-                replace = manage_install.replace_file
                 swap = manage_install.rename_swap
                 orig_retire = manage_install.retire_change
 
@@ -174,11 +173,6 @@ raise SystemExit(manage_install.main())
                     if source.parent == self.base / "app/releases" and target.is_relative_to(self.base / manage_install.TRANSACTION / "app"):
                         raise OSError("测试更新中断")
                     rename(source, target)
-
-                def fail_publishing_receipt_replace(source, target):
-                    if source.parent.name == "new" and target == self.base / "receipt.json":
-                        raise OSError("测试更新中断")
-                    replace(source, target)
 
                 def fail_publishing_receipt_swap(source, target):
                     if source.parent.name == "new" and target == self.base / "receipt.json":
@@ -192,7 +186,6 @@ raise SystemExit(manage_install.main())
 
                 if fail_stage == "publish_receipt":
                     with patch.object(manage_install, "_source_payloads", return_value=payloads), \
-                            patch.object(manage_install, "replace_file", side_effect=fail_publishing_receipt_replace), \
                             patch.object(manage_install, "rename_swap", side_effect=fail_publishing_receipt_swap), \
                             self.assertRaisesRegex(manage_install.InstallError, "已恢复原版本"):
                         manage_install.update(self.prefix)
@@ -293,7 +286,6 @@ prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 pending_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
 target_ops = int(sys.argv.pop(1))
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 in_live = False
 live_ops = 0
@@ -315,18 +307,12 @@ def wrapped_rename(source, target):
     if in_live:
         on_live_op()
 
-def wrapped_replace(source, target):
-    orig_replace(source, target)
-    if in_live:
-        on_live_op()
-
 def wrapped_swap(source, target):
     orig_swap(source, target)
     if in_live:
         on_live_op()
 
 manage_install.rename_exclusive = wrapped_rename
-manage_install.replace_file = wrapped_replace
 manage_install.rename_swap = wrapped_swap
 raise SystemExit(manage_install.main())
 """
@@ -338,7 +324,6 @@ from scripts import manage_install
 target_ops = int(sys.argv.pop(1))
 orig_exec = manage_install._execute_recovery_ops
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 in_recovery = False
 recovery_ops = 0
@@ -362,11 +347,6 @@ def wrapped_rename(source, target):
     if in_recovery:
         record_op()
 
-def wrapped_replace(source, target):
-    orig_replace(source, target)
-    if in_recovery:
-        record_op()
-
 def wrapped_swap(source, target):
     orig_swap(source, target)
     if in_recovery:
@@ -374,7 +354,6 @@ def wrapped_swap(source, target):
 
 manage_install._execute_recovery_ops = wrapped_exec
 manage_install.rename_exclusive = wrapped_rename
-manage_install.replace_file = wrapped_replace
 manage_install.rename_swap = wrapped_swap
 raise SystemExit(manage_install.main())
 """
@@ -3779,8 +3758,6 @@ raise SystemExit(manage_install.main())
             STATE=Path("state"),
             RECEIPT=Path("receipt.json"),
             LAUNCHER=win_launcher,
-            REQUIRED={win_launcher.as_posix(), "app/main.py", "app/daily_fortune/__init__.py"},
-            PACKAGE_FILE=manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z"),
             INSTALL_SCRIPT=".\\install.ps1",
             installation_lock=lambda _prefix: nullcontext(),
         )
@@ -3970,8 +3947,6 @@ raise SystemExit(manage_install.main())
             STATE=Path("state"),
             RECEIPT=Path("receipt.json"),
             LAUNCHER=win_launcher,
-            REQUIRED={win_launcher.as_posix(), "app/main.py", "app/daily_fortune/__init__.py"},
-            PACKAGE_FILE=manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z"),
             INSTALL_SCRIPT=".\\install.ps1",
             installation_lock=lambda _prefix: nullcontext(),
         )
@@ -4926,8 +4901,6 @@ raise SystemExit(manage_install.main())
             STATE=win_state,
             RECEIPT=win_receipt,
             LAUNCHER=win_launcher,
-            REQUIRED={win_launcher.as_posix(), "app/main.py", "app/daily_fortune/__init__.py"},
-            PACKAGE_FILE=manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z"),
             installation_lock=lambda _prefix: nullcontext(),
         ):
             self.assertFalse(manage_install._has_recoverable_windows_state(unverified))
@@ -5110,20 +5083,13 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 live_receipt = prefix / manage_install.RECEIPT
-replace = manage_install.replace_file
 swap = manage_install.rename_swap
-
-def interrupt_replace(source, target):
-    replace(source, target)
-    if Path(target) == live_receipt:
-        os._exit(73)
 
 def interrupt_swap(source, target):
     swap(source, target)
     if Path(target) == live_receipt:
         os._exit(73)
 
-manage_install.replace_file = interrupt_replace
 manage_install.rename_swap = interrupt_swap
 raise SystemExit(manage_install.main())
 """
@@ -6289,11 +6255,9 @@ launcher = prefix / manage_install.LAUNCHER
 app_main = prefix / manage_install.APP / "main.py"
 receipt = prefix / manage_install.RECEIPT
 tx_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 swap_steps = 0
-replace_steps = 0
 move_steps = 0
 in_switch = False
 
@@ -6314,15 +6278,6 @@ def wrapped_swap(source, target):
     if in_switch:
         assert_live_available(f"after_swap:{Path(target).name}")
 
-def wrapped_replace(source, target):
-    global replace_steps
-    if in_switch:
-        assert_live_available(f"before_replace:{Path(target).name}")
-    orig_replace(source, target)
-    replace_steps += 1
-    if in_switch:
-        assert_live_available(f"after_replace:{Path(target).name}")
-
 def wrapped_rename(source, target):
     global in_switch, move_steps
     if in_switch:
@@ -6335,10 +6290,9 @@ def wrapped_rename(source, target):
         assert_live_available(f"after_move:{Path(target).name}")
 
 manage_install.rename_swap = wrapped_swap
-manage_install.replace_file = wrapped_replace
 manage_install.rename_exclusive = wrapped_rename
 code = manage_install.main()
-print(f"SWAP_STEPS={swap_steps} REPLACE_STEPS={replace_steps} MOVE_STEPS={move_steps}")
+print(f"SWAP_STEPS={swap_steps} MOVE_STEPS={move_steps}")
 raise SystemExit(code)
 """
         updated = subprocess.run(
@@ -6347,7 +6301,7 @@ raise SystemExit(code)
         )
         self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
         self.assertIn("更新完成", updated.stdout)
-        self.assertRegex(updated.stdout, r"SWAP_STEPS=3 REPLACE_STEPS=0 MOVE_STEPS=6\b")
+        self.assertRegex(updated.stdout, r"SWAP_STEPS=3 MOVE_STEPS=6\b")
         expected_version = subprocess.check_output(
             [sys.executable, "-I", "-B", str(ROOT / "main.py"), "--version"], env=self.env, text=True,
         )
@@ -6458,20 +6412,13 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 live_app_main = prefix / manage_install.APP / "main.py"
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
-
-def stop_after_main_replace(source, target):
-    orig_replace(source, target)
-    if Path(target) == live_app_main:
-        os._exit(73)
 
 def stop_after_main_swap(source, target):
     orig_swap(source, target)
     if Path(target) == live_app_main:
         os._exit(73)
 
-manage_install.replace_file = stop_after_main_replace
 manage_install.rename_swap = stop_after_main_swap
 raise SystemExit(manage_install.main())
 """
@@ -6602,7 +6549,6 @@ prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 pending_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
 target_ops = int(sys.argv.pop(1))
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 in_live = False
 live_ops = 0
@@ -6624,18 +6570,12 @@ def wrapped_rename(source, target):
     if in_live:
         on_live_op()
 
-def wrapped_replace(source, target):
-    orig_replace(source, target)
-    if in_live:
-        on_live_op()
-
 def wrapped_swap(source, target):
     orig_swap(source, target)
     if in_live:
         on_live_op()
 
 manage_install.rename_exclusive = wrapped_rename
-manage_install.replace_file = wrapped_replace
 manage_install.rename_swap = wrapped_swap
 raise SystemExit(manage_install.main())
 """
@@ -6647,7 +6587,6 @@ from scripts import manage_install
 target_ops = int(sys.argv.pop(1))
 orig_exec = manage_install._execute_recovery_ops
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 in_recovery = False
 recovery_ops = 0
@@ -6671,11 +6610,6 @@ def wrapped_rename(source, target):
     if in_recovery:
         record_op()
 
-def wrapped_replace(source, target):
-    orig_replace(source, target)
-    if in_recovery:
-        record_op()
-
 def wrapped_swap(source, target):
     orig_swap(source, target)
     if in_recovery:
@@ -6683,7 +6617,6 @@ def wrapped_swap(source, target):
 
 manage_install._execute_recovery_ops = wrapped_exec
 manage_install.rename_exclusive = wrapped_rename
-manage_install.replace_file = wrapped_replace
 manage_install.rename_swap = wrapped_swap
 raise SystemExit(manage_install.main())
 """
@@ -6998,9 +6931,6 @@ def assert_boundary(stage):
     assert proc.stdout.strip() == expected, f"unexpected output at {stage}: {proc.stdout!r} != {expected!r}"
     probes += 1
 
-def unexpected_replace(source, target):
-    raise AssertionError(f"unexpected replace_file: {source} -> {target}")
-
 def wrapped_exchange(source, target):
     global main_cutover
     assert in_switch and target in (launcher, app_main), target
@@ -7032,7 +6962,6 @@ def wrapped_rename(source, target):
 
 manage_install.rename_swap = unsupported_swap
 manage_install._exchange_data = wrapped_exchange
-manage_install.replace_file = unexpected_replace
 manage_install.rename_exclusive = wrapped_rename
 code = manage_install.main()
 assert not receipt_gap and receipt_gap_probes == 1, receipt_gap_probes
@@ -7150,12 +7079,6 @@ raise SystemExit(manage_install.main())
         win_state = Path("state")
         win_receipt = Path("receipt.json")
         win_launcher = Path("bin/daily-fortune.cmd")
-        win_required = {
-            win_launcher.as_posix(),
-            "app/main.py",
-            "app/daily_fortune/__init__.py",
-        }
-        win_pkg_re = manage_install.re.compile(r"app/daily_fortune/[A-Za-z_][A-Za-z_0-9]*\.py\Z")
         with patch.multiple(
             manage_install,
             WINDOWS=True,
@@ -7165,8 +7088,6 @@ raise SystemExit(manage_install.main())
             STATE=win_state,
             RECEIPT=win_receipt,
             LAUNCHER=win_launcher,
-            REQUIRED=win_required,
-            PACKAGE_FILE=win_pkg_re,
             INSTALL_SCRIPT=".\\install.ps1",
             installation_lock=lambda _prefix: nullcontext(),
             check_removable=lambda _path: None,
@@ -7261,7 +7182,6 @@ raise SystemExit(manage_install.main())
                         patch.object(manage_install, "_supports_rename_swap", return_value=False),
                         patch.object(manage_install, "_exchange_data", side_effect=win_exchange),
                         patch.object(manage_install, "rename_exclusive", side_effect=win_rename),
-                        patch.object(manage_install, "replace_file", side_effect=AssertionError("replace_file")),
                         redirect_stdout(io.StringIO()),
                     ):
                         manage_install.update(win_prefix)
@@ -7838,9 +7758,6 @@ def wrapped_swap(source, target):
             exchanged.append(target)
         check_cli(f"after_swap:{{target.name}}")
 
-def unexpected_replace(source, target):
-    raise AssertionError(f"unexpected replace_file: {{source}} -> {{target}}")
-
 def wrapped_rename(source, target):
     global in_switch
     if in_switch:
@@ -7857,7 +7774,6 @@ if {mode == "enotsup"!r}:
     manage_install._exchange_data = wrapped_swap
 else:
     manage_install.rename_swap = wrapped_swap
-manage_install.replace_file = unexpected_replace
 manage_install.rename_exclusive = wrapped_rename
 rc = manage_install.main()
 assert exchanged == [launcher, app_main], exchanged
@@ -7890,17 +7806,11 @@ from scripts import manage_install
 
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 main_file = prefix / manage_install.APP / "main.py"
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 
 def unsupported_swap(source, target):
     raise OSError(errno.ENOTSUP, "Operation not supported", str(source), None, str(target))
-
-def w_replace(source, target):
-    orig_replace(source, target)
-    if Path(target) == main_file:
-        os._exit(73)
 
 def w_swap(source, target):
     orig_swap(source, target)
@@ -7912,7 +7822,6 @@ def w_rename(source, target):
     if Path(target) == main_file:
         os._exit(73)
 
-manage_install.replace_file = w_replace
 if {mode == "enotsup"!r}:
     manage_install.rename_swap = unsupported_swap
     manage_install._exchange_data = w_swap
@@ -7938,7 +7847,6 @@ prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 launcher = prefix / manage_install.LAUNCHER
 orig_exec = manage_install._execute_recovery_ops
 orig_swap = manage_install.rename_swap
-orig_replace = manage_install.replace_file
 orig_rename = manage_install.rename_exclusive
 in_rec = False
 order = []
@@ -7963,14 +7871,6 @@ def w_swap(s, t):
     if in_rec:
         check_cli(f"after_swap:{Path(t).name}")
 
-def w_replace(s, t):
-    if in_rec:
-        check_cli(f"before_replace:{Path(t).name}")
-        order.append(("replace", Path(t).name))
-    orig_replace(s, t)
-    if in_rec:
-        check_cli(f"after_replace:{Path(t).name}")
-
 def w_rename(s, t):
     if in_rec:
         check_cli(f"before_rename:{Path(t).name}")
@@ -7988,7 +7888,6 @@ if sys.argv.pop(1) == "enotsup":
     manage_install._exchange_data = w_swap
 else:
     manage_install.rename_swap = w_swap
-manage_install.replace_file = w_replace
 manage_install.rename_exclusive = w_rename
 rc = manage_install.main()
 targets = [name for _, name in order]
@@ -8079,7 +7978,6 @@ share_dir = (prefix / "share").resolve()
 tx_dir = prefix / manage_install.BASE / manage_install.TRANSACTION
 receipt_file = prefix / manage_install.RECEIPT
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 orig_link = os.link
 
@@ -8111,20 +8009,12 @@ def w_rename(s, t):
     if {stop_target == "tx"!r} and Path(t) == tx_dir:
         os._exit(73)
 
-def w_replace(s, t):
-    if {stop_target == "receipt"!r} and Path(t) == receipt_file:
-        os._exit(73)
-    if {simulate_exdev!r} and crosses(s, t):
-        raise OSError(errno.EXDEV, "Invalid cross-device link", str(s), None, str(t))
-    orig_replace(s, t)
-
 def w_swap(s, t):
     if {stop_target == "receipt"!r} and Path(t) == receipt_file:
         os._exit(73)
     orig_swap(s, t)
 
 manage_install.rename_exclusive = w_rename
-manage_install.replace_file = w_replace
 manage_install.rename_swap = w_swap
 raise SystemExit(manage_install.main())
 """
@@ -8176,20 +8066,13 @@ from scripts import manage_install
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 launcher_file = prefix / manage_install.LAUNCHER
 orig_swap = manage_install.rename_swap
-orig_replace = manage_install.replace_file
 
 def on_swap(s, t):
     orig_swap(s, t)
     if Path(t) == launcher_file:
         os._exit(73)
 
-def on_replace(s, t):
-    orig_replace(s, t)
-    if Path(t) == launcher_file:
-        os._exit(73)
-
 manage_install.rename_swap = on_swap
-manage_install.replace_file = on_replace
 raise SystemExit(manage_install.main())
 """
                     crashed = subprocess.run(
@@ -8321,20 +8204,13 @@ from scripts import manage_install
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 launcher_file = prefix / manage_install.LAUNCHER
 orig_swap = manage_install.rename_swap
-orig_replace = manage_install.replace_file
 
 def on_swap(s, t):
     orig_swap(s, t)
     if Path(t) == launcher_file:
         os._exit(73)
 
-def on_replace(s, t):
-    orig_replace(s, t)
-    if Path(t) == launcher_file:
-        os._exit(73)
-
 manage_install.rename_swap = on_swap
-manage_install.replace_file = on_replace
 raise SystemExit(manage_install.main())
 """
         crashed = subprocess.run(
@@ -8398,7 +8274,6 @@ prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 bin_dir = (prefix / "bin").resolve()
 share_dir = (prefix / "share").resolve()
 orig_rename = manage_install.rename_exclusive
-orig_replace = manage_install.replace_file
 orig_os_replace = os.replace
 orig_os_link = os.link
 
@@ -8415,11 +8290,6 @@ def xv_rename(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
     return orig_rename(source, target)
 
-def xv_replace(source, target):
-    if crosses(source, target):
-        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    return orig_replace(source, target)
-
 def xv_os_replace(source, target):
     if crosses(source, target):
         raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
@@ -8431,7 +8301,6 @@ def xv_os_link(source, target):
     return orig_os_link(source, target)
 
 manage_install.rename_exclusive = xv_rename
-manage_install.replace_file = xv_replace
 os.replace = xv_os_replace
 os.link = xv_os_link
 raise SystemExit(manage_install.main())
@@ -8505,20 +8374,13 @@ from scripts import manage_install
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 receipt_file = prefix / manage_install.RECEIPT
 orig_swap = manage_install.rename_swap
-orig_replace = manage_install.replace_file
 
 def s_swap(s, t):
     orig_swap(s, t)
     if Path(t) == receipt_file:
         os._exit(73)
 
-def s_replace(s, t):
-    orig_replace(s, t)
-    if Path(t) == receipt_file:
-        os._exit(73)
-
 manage_install.rename_swap = s_swap
-manage_install.replace_file = s_replace
 raise SystemExit(manage_install.main())
 """,
                 "update", "--prefix", str(self.prefix),
@@ -8543,7 +8405,6 @@ from scripts import manage_install
 prefix = manage_install.prefix_path(sys.argv[sys.argv.index("--prefix") + 1])
 bin_dir = (prefix / "bin").resolve()
 share_dir = (prefix / "share").resolve()
-orig_replace = manage_install.replace_file
 orig_swap = manage_install.rename_swap
 orig_rename = manage_install.rename_exclusive
 orig_write_meta = manage_install._write_copy_with_metadata
@@ -8552,11 +8413,6 @@ def crosses_volumes(source, target):
     src = Path(source).resolve()
     dst = Path(target).resolve()
     return (src.is_relative_to(share_dir) and dst.is_relative_to(bin_dir)) or (src.is_relative_to(bin_dir) and dst.is_relative_to(share_dir))
-
-def xv_replace(source, target):
-    if crosses_volumes(source, target):
-        raise OSError(errno.EXDEV, "Invalid cross-device link", str(source), None, str(target))
-    return orig_replace(source, target)
 
 def xv_swap(source, target):
     if crosses_volumes(source, target):
@@ -8573,7 +8429,6 @@ def crash_after_write(source, target, raw):
     if Path(target).resolve().parent == bin_dir:
         os._exit(76)
 
-manage_install.replace_file = xv_replace
 manage_install.rename_swap = xv_swap
 manage_install.rename_exclusive = xv_rename
 manage_install._write_copy_with_metadata = crash_after_write

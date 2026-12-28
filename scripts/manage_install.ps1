@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('install', 'update', 'uninstall')]
     [string]$Action,
-    [string]$Prefix
+    [string]$Prefix,
+    [switch]$Repair
 )
 
 $manager = Join-Path $PSScriptRoot 'manage_install.py'
@@ -13,6 +14,9 @@ if ($PSBoundParameters.ContainsKey('Prefix')) {
         $normalizedPrefix = $normalizedPrefix.TrimEnd([char[]]@('\', '/'))
     }
     $arguments += @('--prefix', $normalizedPrefix)
+}
+if ($Repair) {
+    $arguments += '--repair'
 }
 
 $versionCheck = 'import sys; raise SystemExit(not sys.version_info >= (3, 11))'

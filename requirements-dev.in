@@ -1,0 +1,5 @@
+# Direct development tools. requirements-dev.txt is generated from this file:
+#   pip-compile --generate-hashes --strip-extras requirements-dev.in
+mypy==2.5.0
+ruff==0.17.8
+shellcheck-py==0.12.0.1

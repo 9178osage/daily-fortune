@@ -268,7 +268,6 @@ def watch(operation):
 
 replace_with_backup = m.replace_file_with_backup
 m.replace_file_with_backup = watch(replace_with_backup)
-m.replace_file = watch(m.replace_file)
 m.rename_exclusive = watch(m.rename_exclusive)
 raise SystemExit(m.main())
 """

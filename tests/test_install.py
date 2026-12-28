@@ -240,6 +240,62 @@ raise SystemExit(manage_install.main())
             ["bin", "share", "share/daily-fortune", "share/daily-fortune/state"],
         )
 
+    @unittest.skipUnless(sys.platform == "darwin", "安装器使用 macOS 排他改名")
+    def test_install_from_virtual_environment_outlives_the_environment(self):
+        environment = self.root / "project venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True, timeout=60)
+        env = dict(self.env, PATH=f"{environment}/bin:/usr/bin:/bin")
+        del env["PYTHON"]
+        installed = subprocess.run(
+            ["/bin/sh", str(ROOT / "install.sh"), "--prefix", str(self.prefix)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertNotIn(str(environment), self.launcher.read_text(encoding="utf-8"))
+        shutil.rmtree(environment)
+        self.assertIn("今日运势", self.run_installed("--version"))
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 符号链接")
+    def test_virtual_environment_resolves_to_the_stable_entry_it_came_from(self):
+        def executable(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\n", encoding="utf-8")
+            path.chmod(0o755)
+            return path
+
+        patch_release = executable(self.root / "Cellar/3.15.2/bin/python3")
+        stable = self.root / "opt/python@3.15/bin/python3"
+        stable.parent.mkdir(parents=True)
+        stable.symlink_to(patch_release)
+        python = self.root / "venv/bin/python3"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(patch_release)
+        config = self.root / "venv/pyvenv.cfg"
+        config.write_text(f"home = {stable.parent}\nexecutable = {patch_release}\n", encoding="utf-8")
+        self.assertEqual(manage_install._base_interpreter(str(python)), str(stable))
+        # "home" may also hold a python3 of another version; never switch to that one.
+        stable.unlink()
+        executable(stable)
+        self.assertEqual(manage_install._base_interpreter(str(python)), str(patch_release))
+        self.assertEqual(manage_install._base_interpreter(str(stable)), str(stable))
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX flock")
+    def test_waiting_for_another_installer_is_announced_and_bounded(self):
+        prefix = manage_install.prefix_path(self.prefix)
+        output = io.StringIO()
+        other = os.open("/", os.O_RDONLY)
+        try:
+            manage_install.fcntl.flock(other, manage_install.fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            with patch.object(manage_install, "LOCK_WAIT_SECONDS", 0.5), redirect_stderr(output), \
+                    self.assertRaisesRegex(manage_install.InstallError, "超过 0.5 秒"), \
+                    manage_install.installation_lock(prefix):
+                self.fail("the lock is held elsewhere")
+            self.assertEqual(output.getvalue().count("正在等待其他安装"), 1)
+        finally:
+            os.close(other)
+        with manage_install.installation_lock(prefix):
+            pass
+
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_finder_metadata_never_blocks_maintenance(self):
         self.manage("install")
@@ -4776,9 +4832,12 @@ raise SystemExit(manage_install.main())
 
     def test_windows_launcher_runs_bound_python_once(self):
         python = self.root / "Python 3.11 & 100%.exe"
+        # The PowerShell scripts vetted sys.executable, so an ambient PYTHON is ignored.
         with patch.object(manage_install, "WINDOWS", True), \
-                patch.dict(os.environ, {"PYTHON": str(python)}):
+                patch.object(sys, "executable", str(python)), \
+                patch.dict(os.environ, {"PYTHON": "/unrelated/python"}):
             launcher = manage_install.launcher_bytes(self.prefix).decode("utf-8")
+        self.assertNotIn("/unrelated/python", launcher)
         escaped = str(python).replace("%", "%%")
         self.assertIn(f'if exist "{escaped}" goto run-python', launcher)
         self.assertIn(f'"{escaped}" -I -B', launcher)
@@ -7242,7 +7301,7 @@ raise SystemExit(manage_install.main())
                 shutil.copy2(win_fixture / "main.py", win_prefix / "app/main.py")
                 for py_file in sorted((win_fixture / "daily_fortune").glob("*.py")):
                     shutil.copy2(py_file, win_prefix / "app/daily_fortune" / py_file.name)
-                with patch.dict(os.environ, {"PYTHON": str(alt_python_1)}):
+                with patch.object(sys, "executable", str(alt_python_1)):
                     win_old_cmd = manage_install.launcher_bytes(win_prefix)
                 (win_prefix / win_launcher).write_bytes(win_old_cmd)
                 win_old_files = {
@@ -7320,7 +7379,7 @@ raise SystemExit(manage_install.main())
                     self.assertFalse(receipt_gap)
                     self.assertEqual(probes, 10 + 4 * len(expected_exchanges))
 
-                with patch.dict(os.environ, {"PYTHON": str(alt_python_2)}):
+                with patch.object(sys, "executable", str(alt_python_2)):
                     check_win_update(ROOT, "今日运势 1.6.0", expected_v1, [win_cmd, win_main])
                     check_win_update(source_162, expected_v1, "今日运势 1.6.2", [])
                 with redirect_stdout(io.StringIO()):

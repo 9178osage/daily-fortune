@@ -22,6 +22,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from typing import BinaryIO, Callable, Optional
 import uuid
 from ctypes import wintypes
@@ -39,6 +40,7 @@ STATE = BASE / "state"
 RECEIPT = BASE / "receipt.json"
 LAUNCHER = Path("bin") / (COMMAND + ".cmd" if WINDOWS else COMMAND)
 LOCK_NAME = ".install.lock"
+LOCK_WAIT_SECONDS = 60
 BACKUPS = "backups"
 PRESERVED_DIR = "preserved"
 BACKUP_PREFIX = "daily-fortune-backup-"
@@ -847,14 +849,42 @@ def launcher_bytes(prefix):
     return launcher.encode("utf-8")
 
 
+def _base_interpreter(python: str) -> str:
+    """Resolve a virtual environment's Python to the one it was created from.
+
+    The command only needs the standard library, and a launcher bound to an
+    environment would stop working as soon as that environment is deleted.
+    """
+    path = Path(python)
+    config = next((c for c in (path.parent / "pyvenv.cfg", path.parent.parent / "pyvenv.cfg") if regular(c)), None)
+    if config is None:
+        return python
+    lines = config.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    settings = {key.strip().lower(): value.strip() for key, _, value in (line.partition("=") for line in lines)}
+    # "home" keeps the entry the environment was created from, such as Homebrew's
+    # versionless directory. "executable" can name a patch release removed later.
+    for name in (path.name, path.resolve().name, "python3"):
+        base = Path(settings.get("home", "")) / name
+        with suppress(OSError):
+            if base.is_absolute() and os.access(base, os.X_OK) and os.path.samefile(base, path):
+                return str(base)
+    for key in ("executable", "base-executable"):
+        recorded = settings.get(key, "")
+        if os.path.isabs(recorded) and os.access(recorded, os.X_OK):
+            return recorded
+    return python
+
+
 def _launcher_python():
-    candidate = os.environ.get("PYTHON") or sys.executable
+    # The Windows scripts have already checked the interpreter running this file;
+    # an unrelated PYTHON variable must not replace it.
+    candidate = sys.executable if WINDOWS else os.environ.get("PYTHON") or sys.executable
     if not os.path.isabs(candidate):
         resolved = shutil.which(candidate)
         if not resolved:
             raise InstallError("无法确定 Python 解释器绝对路径：{}".format(candidate))
         candidate = resolved
-    return os.path.abspath(candidate)
+    return _base_interpreter(os.path.abspath(candidate))
 
 
 def check_install_target(prefix):
@@ -1061,6 +1091,27 @@ def checked_hashes(files) -> dict[str, str]:
     return files
 
 
+def _wait_for_lock(try_lock: Callable[[], object]) -> None:
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    announced = False
+    while True:
+        try:
+            try_lock()
+            return
+        except OSError as error:
+            # A lock held elsewhere is EAGAIN on POSIX and EACCES on Windows.
+            if error.errno not in {errno.EAGAIN, errno.EACCES}:
+                raise
+        if time.monotonic() >= deadline:
+            raise InstallError(
+                "等待其他安装、更新或卸载任务超过 {} 秒，已停止。请确认它们已结束后重试。".format(LOCK_WAIT_SECONDS)
+            )
+        if not announced:
+            print("正在等待其他安装、更新或卸载任务结束……", file=sys.stderr, flush=True)
+            announced = True
+        time.sleep(0.2)
+
+
 @contextmanager
 def installation_lock(prefix):
     base = prefix / BASE
@@ -1074,7 +1125,9 @@ def installation_lock(prefix):
             stream.seek(0)
             # Windows accepts locking a byte beyond EOF. Closing the handle
             # releases the lock and leaves the inode for the next process.
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[name-defined]
+            _wait_for_lock(
+                lambda: msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[name-defined]
+            )
             yield
         return
     # Lock one stable directory for all operations. Using prefix would allow a
@@ -1083,7 +1136,7 @@ def installation_lock(prefix):
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_directory, flags)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)  # type: ignore[name-defined]
+        _wait_for_lock(lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB))  # type: ignore[name-defined]
         yield
     finally:
         os.close(fd)

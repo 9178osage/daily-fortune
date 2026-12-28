@@ -325,6 +325,11 @@ class InstallError(Exception):
     pass
 
 
+def _error_text(error: BaseException) -> str:
+    # Ctrl-C carries no message, and exception instances are always truthy.
+    return str(error) or ("操作被中断" if isinstance(error, KeyboardInterrupt) else type(error).__name__)
+
+
 def exists(path):
     return os.path.lexists(str(path))
 
@@ -634,6 +639,17 @@ def _write_committed_marker(
     _write_atomic_marker(marker, committed.to_dict(), replace_existing=replace_existing and marker_exists)
 
 
+def _remove_owned_record(path: Path) -> None:
+    """Remove a validated record that only the installer ever writes.
+
+    The quarantine used for user-editable files can leave its directory behind
+    when interrupted. Inside the installation directory that leftover would
+    make every later run stop, so these records are unlinked in one step.
+    """
+    path.unlink()
+    _fsync_dir_required(path.parent)
+
+
 def _remove_verified_json_marker(
     prefix: Path,
     filename: str,
@@ -645,21 +661,12 @@ def _remove_verified_json_marker(
     if not exists(marker):
         return
     safe_parent_chain(prefix, base)
-    info = marker.lstat()
-    item = _VerifiedFile(
-        rel=filename,
-        rel_path=Path(filename),
-        dev=info.st_dev,
-        ino=info.st_ino,
-        size=info.st_size,
-        mtime_ns=info.st_mtime_ns,
-        ctime_ns=info.st_ctime_ns,
-        expected_kind="journal",
-        expected_journal=expected_payload,
-    )
-    issue = _unlink_verified_file(base, item, verify_identity=True)
-    if issue is not None:
+    if read_json(marker, label) != expected_payload:
         raise InstallError("{}校验失败或无法清理：{}".format(label, marker))
+    try:
+        _remove_owned_record(marker)
+    except OSError as error:
+        raise InstallError("{}校验失败或无法清理：{}（{}）".format(label, marker, error)) from error
 
 
 def _remove_pending_install_marker(prefix: Path) -> None:
@@ -5351,21 +5358,7 @@ def _cleanup_stale_staging(prefix: Path) -> _StaleCleanupReport:
                 )
                 continue
             try:
-                fd_info, raw = _read_marker_temp_bytes(entry)
-                item = _VerifiedFile(
-                    rel=entry.name,
-                    rel_path=Path(entry.name),
-                    dev=fd_info.st_dev,
-                    ino=fd_info.st_ino,
-                    size=fd_info.st_size,
-                    mtime_ns=fd_info.st_mtime_ns,
-                    ctime_ns=fd_info.st_ctime_ns,
-                    expected_kind="file",
-                    expected_hash=digest(raw),
-                )
-                issue = _unlink_verified_file(base, item, verify_identity=True)
-                if issue is not None:
-                    _preserve_unverified_directory(prefix, entry, "暂存启动器清理记录未能删除（{}）".format(issue))
+                _remove_owned_record(entry)
             except (OSError, InstallError) as error:
                 _preserve_unverified_directory(prefix, entry, "暂存启动器清理记录删除失败（{}）".format(error))
         elif entry.name.startswith(CLEANUP_PREFIX):
@@ -8737,14 +8730,17 @@ def apply_change(
         try:
             recover_change(prefix, concurrent_abort=concurrent_abort)
         except _ConcurrentModificationError as post_error:
-            if not isinstance(error, _ConcurrentModificationError) and error:
-                raise InstallError("{}（触发回滚的原因为：{}）".format(post_error, error)) from error
+            if not isinstance(error, _ConcurrentModificationError):
+                raise InstallError("{}（触发回滚的原因为：{}）".format(post_error, _error_text(error))) from error
             raise InstallError(str(post_error)) from error
         except (OSError, InstallError, KeyboardInterrupt) as rollback_error:
             raise InstallError("安装变更中断，恢复失败：{}。请检查恢复目录：{}".format(
-                rollback_error, pending)) from error
+                _error_text(rollback_error), pending)) from error
         outcome = "已撤销未完成的安装" if installing else "已恢复原版本"
-        raise InstallError("{}。{}。".format(error or "安装变更被中断", outcome)) from error
+        if isinstance(error, KeyboardInterrupt):
+            print("{}。".format(outcome), file=sys.stderr)
+            raise
+        raise InstallError("{}。{}。".format(_error_text(error), outcome)) from error
 
 
 def update(prefix):

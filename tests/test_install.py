@@ -209,6 +209,79 @@ raise SystemExit(manage_install.main())
                 self.manage("uninstall")
 
     @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
+    def test_ctrl_c_during_switch_restores_and_exits_as_interrupted(self):
+        self.manage("install")
+        payloads = manage_install._source_payloads()
+        payloads["daily_fortune/__init__.py"] += b"\n# Different staged source\n"
+        receipt = (self.base / "receipt.json").read_bytes()
+        releases = manage_install.prefix_path(self.prefix) / manage_install.APP / "releases"
+        rename = manage_install.rename_exclusive
+
+        def press_ctrl_c(source, target):
+            if Path(target).parent == releases:
+                raise KeyboardInterrupt
+            rename(source, target)
+
+        errors = io.StringIO()
+        with patch.dict(os.environ, self.env), \
+                patch.object(sys, "argv", ["manage_install.py", "update", "--prefix", str(self.prefix)]), \
+                patch.object(manage_install, "_source_payloads", return_value=payloads), \
+                patch.object(manage_install, "rename_exclusive", side_effect=press_ctrl_c), \
+                redirect_stderr(errors):
+            status = manage_install.main()
+        self.assertEqual(status, 130)
+        self.assertEqual(errors.getvalue().split(), ["已恢复原版本。", "更新已中断。"])
+        self.assertEqual((self.base / "receipt.json").read_bytes(), receipt)
+        self.assertIn("今日运势", self.run_installed("--version"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "安装器使用 macOS 排他改名")
+    def test_interrupting_commit_marker_removal_never_blocks_later_runs(self):
+        remove_marker = manage_install._remove_committed_marker
+
+        def interrupted(action, step):
+            """Press Ctrl-C at the N-th disk change made while the commit marker is removed."""
+            changes = 0
+
+            def counted(function):
+                def wrapper(*args, **kwargs):
+                    nonlocal changes
+                    changes += 1
+                    if changes == step:
+                        raise KeyboardInterrupt
+                    return function(*args, **kwargs)
+                return wrapper
+
+            def remove(prefix):
+                with patch.multiple(os, **{
+                    name: counted(getattr(os, name)) for name in ("mkdir", "unlink", "rmdir", "fsync")
+                }), patch.object(
+                    manage_install, "_darwin_renamex_np", counted(manage_install._darwin_renamex_np),
+                ):
+                    remove_marker(prefix)
+
+            with patch.dict(os.environ, self.env), \
+                    patch.object(manage_install, "_remove_committed_marker", side_effect=remove), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                try:
+                    getattr(manage_install, action)(self.prefix)
+                except KeyboardInterrupt:
+                    return True
+            return False
+
+        for action, follow_ups in (("install", ("update", "uninstall")), ("uninstall", ("install", "uninstall"))):
+            step, stopped = 0, True
+            while stopped:
+                step += 1
+                with self.subTest(action=action, step=step):
+                    self.prefix = manage_install.prefix_path(self.root / f"marker-{action}-{step}")
+                    if action == "uninstall":
+                        self.manage("install")
+                    stopped = interrupted(action, step)
+                    for follow_up in follow_ups:
+                        self.manage(follow_up)
+            self.assertGreater(step, 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "更新器使用 macOS 排他改名")
     def test_update_recovers_after_process_termination(self):
         live_interrupt_driver = """
 import os

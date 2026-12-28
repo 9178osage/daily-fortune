@@ -52,6 +52,9 @@ def _fetch_to_part(url, part, start, timeout):
         while chunk := response.read(chunk_size):
             stream.write(chunk)
             stream.flush()
+    # A dropped connection just ends the loop; the unread Content-Length reveals it.
+    if missing := getattr(response, "length", None):
+        raise OSError(f"下载中断，还差 {missing} 字节。残片已保留，重新运行同一命令可续传：{part}")
     return False
 
 

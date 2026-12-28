@@ -205,6 +205,33 @@ class CliTests(unittest.TestCase):
             previews[drawn_day],
         )
 
+    @unittest.skipIf(os.name == "nt", "需要在启动前关闭 POSIX 文件描述符")
+    def test_streams_closed_before_startup_never_cause_tracebacks(self):
+        def run(closed, *args, **streams):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(ROOT / "main.py"), *args],
+                env=self.env, encoding="utf-8", preexec_fn=lambda: os.close(closed), **streams,
+            )
+
+        pipe = subprocess.PIPE
+        no_output = run(1, stderr=pipe)
+        self.assertEqual((no_output.returncode, no_output.stderr), (1, "今日运势：无法输出报告：标准输出已关闭。\n"))
+        self.assertEqual(run(1, "--help", stderr=pipe).returncode, 0)
+        self.assertEqual(run(2, "--bogus", stdout=pipe).returncode, 2)
+        # Nothing was shown, so today's draw must still be available.
+        self.assertEqual(list(self.state.glob("drawn-*")), [])
+
+        master, slave = pty.openpty()  # type: ignore[attr-defined]
+        try:
+            no_input = run(0, stdout=slave, stderr=pipe)
+            shown = os.read(master, 65536).decode("utf-8")
+        finally:
+            os.close(slave)
+            os.close(master)
+        self.assertEqual((no_input.returncode, no_input.stderr), (0, ""))
+        self.assertIn("符卡：", shown)
+        self.assertNotIn("回车收阵", shown)
+
     def test_daily_draw_memory(self):
         first_zone = "Pacific/Kiritimati"
         self._verify_daily_draw_memory(first_zone, str(self.state))

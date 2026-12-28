@@ -1402,6 +1402,9 @@ _XATTR_UNSUPPORTED_ERRNOS: frozenset[int] = frozenset(
     for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS")
     if isinstance((code := getattr(errno, name, None)), int)
 )
+# macOS stamps this attribute with the app that wrote the file. setxattr reports
+# success but the kernel keeps its own value, so it can never be carried over.
+_SYSTEM_MANAGED_XATTRS = frozenset({b"com.apple.provenance"})
 _ACL_TYPE_EXTENDED = 0x00000100
 _COPYFILE_ACL = 1 << 0
 
@@ -1489,10 +1492,9 @@ def _copy_darwin_xattrs(
             return vbuf.raw[:vgot]
         raise InstallError("读取扩展属性 {} 时属性值长度持续变化：{}".format(attr_label, path_obj))
 
-    names = read_names()
-    if not names:
-        return
-    for name in names:
+    for name in read_names():
+        if name in _SYSTEM_MANAGED_XATTRS:
+            continue
         attr_label = name.decode("utf-8", errors="replace")
         value = read_value(src_arg, src_label, name)
         vbuf = ctypes.create_string_buffer(value, len(value)) if value else ctypes.create_string_buffer(1)

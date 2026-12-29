@@ -11374,6 +11374,221 @@ raise SystemExit(manage_install.main())
                 finally:
                     os.umask(old_umask)
 
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接与隔离目录清理")
+    def test_double_interruption_during_launcher_update_leaves_no_hidden_bin_artifacts(self):
+        # Simulate update replacing LAUNCHER, interrupted after launcher swap, then
+        # interrupted a second time inside _unlink_verified_file for staged_launcher.
+        alt_python = self.root / "alt_python_for_double_kill"
+        alt_python.symlink_to(sys.executable)
+
+        windows = [
+            "after_link_guard",
+            "after_quarantine_rename",
+            "after_quarantine_unlink",
+            "after_remove_empty_quarantine",
+            "concurrent_edit_after_quarantine_unlink",
+        ]
+        for window in windows:
+            for retry_action in ("update", "uninstall"):
+                with self.subTest(window=window, retry_action=retry_action):
+                    self.prefix = self.root / f"double-kill-{window}-{retry_action}"
+                    self.manage("install")
+                    self.run_installed("--plain")
+                    state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
+
+                    # Kill #1: interrupt launcher-replacing update right after swapping LAUNCHER.
+                    kill1_driver = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from scripts import manage_install
+
+orig_retire = manage_install.retire_change
+def stop_at_retire(*args, **kwargs):
+    os._exit(99)
+
+with patch.object(manage_install, "retire_change", side_effect=stop_at_retire):
+    manage_install.main()
+"""
+                    k1 = subprocess.run(
+                        [sys.executable, "-B", "-c", kill1_driver, "update", "--prefix", str(self.prefix)],
+                        cwd=ROOT, env=dict(self.env, PYTHON=str(alt_python)),
+                        text=True, capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(k1.returncode, 99, k1.stdout + k1.stderr)
+                    journal = manage_install._parse_journal(self.base / manage_install.TRANSACTION)
+                    assert journal.staged_launcher is not None
+                    staged_name = Path(journal.staged_launcher).name
+                    self.assertEqual(
+                        [p.name for p in (self.prefix / "bin").iterdir()],
+                        [self.launcher.name],
+                    )
+
+                    edited_payload = b"#!/bin/sh\n# concurrently edited staged launcher\n"
+                    held_fd = os.open(self.launcher, os.O_RDWR) if window == "concurrent_edit_after_quarantine_unlink" else None
+                    try:
+                        # Kill #2: retry update (which runs recover_change -> retire_change ->
+                        # _cleanup_staged_launcher), interrupted at each bin/ hidden-file window.
+                        kill2_script = f"""
+import os, sys, tempfile
+from pathlib import Path
+from scripts import manage_install
+
+staged_name = {staged_name!r}
+window = {window!r}
+held_fd = {held_fd!r}
+edited_payload = {edited_payload!r}
+
+orig_link = os.link
+orig_mkdtemp = tempfile.mkdtemp
+orig_rename = manage_install.rename_exclusive
+orig_unlink = Path.unlink
+orig_rmdir = Path.rmdir
+saw_staged_quarantine = False
+
+def h_mkdtemp(*args, **kwargs):
+    d = orig_mkdtemp(*args, **kwargs)
+    if window == "after_link_guard" and Path(d).name.startswith(f".{{staged_name}}.unlink-"):
+        os._exit(98)
+    return d
+
+def h_rename(src, dst):
+    global saw_staged_quarantine
+    orig_rename(src, dst)
+    if Path(src).name == staged_name and Path(dst).parent.name.startswith(f".{{staged_name}}.unlink-"):
+        saw_staged_quarantine = True
+        if window == "after_quarantine_rename":
+            os._exit(98)
+
+def h_unlink(self_p, missing_ok=False):
+    orig_unlink(self_p, missing_ok=missing_ok)
+    if saw_staged_quarantine and self_p.name == staged_name and self_p.parent.name.startswith(f".{{staged_name}}.unlink-"):
+        if window == "after_quarantine_unlink":
+            os._exit(98)
+        if window == "concurrent_edit_after_quarantine_unlink":
+            os.lseek(held_fd, 0, os.SEEK_SET)
+            os.truncate(held_fd, 0)
+            os.write(held_fd, edited_payload)
+            os.fsync(held_fd)
+            os._exit(98)
+
+def h_rmdir(self_p):
+    orig_rmdir(self_p)
+    if window == "after_remove_empty_quarantine" and self_p.name.startswith(f".{{staged_name}}.unlink-"):
+        os._exit(98)
+
+tempfile.mkdtemp = h_mkdtemp
+manage_install.rename_exclusive = h_rename
+Path.unlink = h_unlink
+Path.rmdir = h_rmdir
+manage_install.main()
+"""
+                        k2 = subprocess.run(
+                            [sys.executable, "-B", "-c", kill2_script, "update", "--prefix", str(self.prefix)],
+                            cwd=ROOT, env=dict(self.env, PYTHON=str(alt_python)),
+                            pass_fds=([held_fd] if held_fd is not None else ()),
+                            text=True, capture_output=True, timeout=30,
+                        )
+                    finally:
+                        if held_fd is not None:
+                            os.close(held_fd)
+                    self.assertEqual(k2.returncode, 98, k2.stdout + k2.stderr)
+
+                    # Confirm hidden files were actually created in bin/ by Kill #2.
+                    bin_entries = [p.name for p in (self.prefix / "bin").iterdir()]
+                    self.assertTrue(
+                        any(
+                            n.startswith(".daily-fortune-unlink-guard-")
+                            or n.startswith(f".{staged_name}.unlink-")
+                            for n in bin_entries
+                        ),
+                        bin_entries,
+                    )
+
+                    # Retry recovery via update or uninstall (using manage_install.main).
+                    retry_res = self.manage(retry_action, env=dict(self.env, PYTHON=str(alt_python)))
+                    self.assertEqual(retry_res.returncode, 0, retry_res.stdout + retry_res.stderr)
+
+                    bin_after = [p.name for p in (self.prefix / "bin").iterdir()]
+                    if retry_action == "uninstall":
+                        self.assertEqual(bin_after, [])
+                    else:
+                        self.assertEqual(bin_after, [self.launcher.name])
+                    if window == "concurrent_edit_after_quarantine_unlink":
+                        preserved = [
+                            p
+                            for p in self.prefix.rglob("*")
+                            if (
+                                p.is_file()
+                                and p.parent.name.startswith(manage_install.UNLINK_PRESERVED_PREFIX)
+                                and p.read_bytes() == edited_payload
+                            )
+                        ]
+                        self.assertEqual(len(preserved), 1)
+                        self.assertIn(str(preserved[0]), retry_res.stderr)
+                    self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接与隔离目录清理")
+    def test_orphan_bin_unlink_artifacts_cleaned_while_preserving_last_link_and_user_files(self):
+        for action in ("update", "uninstall"):
+            with self.subTest(action=action):
+                self.prefix = self.root / f"orphan-bin-clean-{action}"
+                self.manage("install")
+                self.run_installed("--plain")
+                state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
+                bin_dir = self.prefix / "bin"
+                user_tool = bin_dir / "user-helper"
+                user_tool.write_text("#!/bin/sh\necho user\n", encoding="utf-8")
+
+                # Case A: pair of hardlinked orphans pointing only to each other across guard + quarantine.
+                paired_payload = b"#!/bin/sh\n# paired orphan last copy\n"
+                q_staged = bin_dir / f"..daily-fortune-launcher-{'a' * 32}.unlink-abcd1234"
+                q_staged.mkdir()
+                q_staged_file = q_staged / f"{manage_install.STAGED_LAUNCHER_PREFIX}{'a' * 32}"
+                q_staged_file.write_bytes(paired_payload)
+                g_paired = bin_dir / f".daily-fortune-unlink-guard-{'b' * 32}-{q_staged_file.name}"
+                os.link(q_staged_file, g_paired)
+
+                # Case B: standalone guard for main launcher (st_nlink == 1) nested inside guard quarantine.
+                nested_payload = b"#!/bin/sh\n# standalone nested guard\n"
+                g_name = f".daily-fortune-unlink-guard-{'c' * 32}-{self.launcher.name}"
+                q_guard = bin_dir / f".{g_name}.unlink-ef90"
+                q_guard.mkdir()
+                (q_guard / g_name).write_bytes(nested_payload)
+                keep_note = q_guard / "unrelated-note.txt"
+                keep_note.write_text("user note in quarantine dir", encoding="utf-8")
+
+                # Case C: empty quarantine dir for staged launcher.
+                q_empty = bin_dir / f"..daily-fortune-launcher-{'d' * 32}.unlink-empty"
+                q_empty.mkdir()
+
+                res = self.manage(action)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+                remaining_hidden = [
+                    p.name
+                    for p in bin_dir.iterdir()
+                    if p.name.startswith(".daily-fortune-unlink-guard-")
+                    or (p.name.startswith(".") and ".unlink-" in p.name and p.name != q_guard.name)
+                ]
+                self.assertEqual(remaining_hidden, [])
+                self.assertFalse((q_guard / g_name).exists())
+                self.assertEqual(keep_note.read_text(encoding="utf-8"), "user note in quarantine dir")
+                self.assertFalse(q_staged.exists())
+                self.assertFalse(q_empty.exists())
+                self.assertEqual(user_tool.read_text(encoding="utf-8"), "#!/bin/sh\necho user\n")
+
+                preserved_contents = {
+                    p.read_bytes(): p
+                    for p in self.prefix.rglob("*")
+                    if p.is_file() and p.parent.name.startswith(manage_install.UNLINK_PRESERVED_PREFIX)
+                }
+                self.assertIn(paired_payload, preserved_contents)
+                self.assertIn(nested_payload, preserved_contents)
+                self.assertIn(str(preserved_contents[paired_payload]), res.stderr)
+                self.assertIn(str(preserved_contents[nested_payload]), res.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
+
 
 if __name__ == "__main__":
     unittest.main()

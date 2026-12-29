@@ -634,6 +634,11 @@ raise SystemExit(manage_install.main())
         manager = source / "scripts/manage_install.py"
         manager.parent.mkdir()
         shutil.copy2(MANAGER, manager)
+        shutil.copytree(
+            ROOT / "scripts/installer",
+            source / "scripts/installer",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
         result = self.manage("install", success=False, manager=manager)
         self.assertIn("daily_fortune/cli.py", result.stderr)
         self.assertFalse(self.prefix.exists())

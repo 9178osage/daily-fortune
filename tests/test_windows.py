@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -567,6 +568,7 @@ raise SystemExit(manage_install.main())
         manager = source / "scripts"
         manager.mkdir()
         shutil.copy2(ROOT / "scripts/manage_install.py", manager / "manage_install.py")
+        shutil.copy2(ROOT / "scripts/__init__.py", manager / "__init__.py")
         shutil.copytree(
             ROOT / "scripts/installer",
             manager / "installer",
@@ -905,3 +907,55 @@ manage_install._raise_recovered_concurrent_abort(
                 self.assertNotIn("发现旧格式候选", repeat)
                 self.assertTrue(pending.exists())
                 self.assertEqual(candidate.read_bytes(), payload)
+
+    def test_entrypoints_work_when_site_packages_has_scripts_package(self):
+        venv_dir = self.external_directory / "shadow-venv"
+        venv.EnvBuilder(with_pip=False).create(venv_dir)
+        venv_python = venv_dir / "Scripts" / "python.exe"
+        purelib = Path(
+            subprocess.check_output(
+                [str(venv_python), "-I", "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            ).strip()
+        )
+        shadow_scripts = purelib / "scripts"
+        shadow_scripts.mkdir(parents=True, exist_ok=True)
+        (shadow_scripts / "__init__.py").write_text("SHADOW = True\n", encoding="utf-8")
+        shadow_probe = subprocess.run(
+            [str(venv_python), "-I", "-B", "-c", "import scripts; print(scripts.__file__)"],
+            cwd=self.external_directory,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(shadow_probe.returncode, 0, shadow_probe.stdout + shadow_probe.stderr)
+        self.assertEqual(Path(shadow_probe.stdout.strip()).resolve(), (shadow_scripts / "__init__.py").resolve())
+
+        shadowed_env = dict(
+            self.env,
+            PATH=str(venv_python.parent) + os.pathsep + self.env["PATH"],
+        )
+        for action in ("install", "update", "uninstall"):
+            process = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(ROOT / f"{action}.ps1"),
+                ],
+                cwd=self.external_directory,
+                env=shadowed_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            if action == "install":
+                self.assertIn(__version__, self.run_launcher("--version"))

@@ -339,7 +339,11 @@ def _cleanup_matching_unlink_guards(prefix: Path, target: Path) -> bool:
             info = guard.lstat()
             target_info = target.lstat()
             if (
-                (info.st_dev, info.st_ino) != (expected_dev, expected_ino)
+                not _cfg._is_plain_reg(info)
+                or not _cfg._is_plain_reg(target_info)
+                or info.st_nlink < 2
+                or target_info.st_nlink < 2
+                or (info.st_dev, info.st_ino) != (expected_dev, expected_ino)
                 or (target_info.st_dev, target_info.st_ino)
                 != (expected_dev, expected_ino)
             ):
@@ -544,6 +548,60 @@ def _recover_quarantined_bin_target(prefix: Path, target: Path) -> Optional[str]
     return None
 
 
+def _hash_verified_regular_file(path: Path, expected_info: os.stat_result) -> Optional[str]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as stream:
+        fd_info = os.fstat(stream.fileno())
+        if not _cfg._is_plain_reg(fd_info) or _stat_identity(fd_info) != _stat_identity(expected_info):
+            return None
+        total, digest_hex = _stream_sha256(stream)
+        fd_after = os.fstat(stream.fileno())
+        if total != fd_info.st_size or _stat_identity(fd_after) != _stat_identity(expected_info):
+            return None
+        return digest_hex
+
+
+def _verify_preserved_guard_for_unlink(
+    prefix: Path,
+    guard: Path,
+    preserved: Path,
+    expected_identity: tuple[int, int],
+) -> tuple[Optional[os.stat_result], Optional[str]]:
+    try:
+        preserved_info = preserved.lstat()
+    except OSError as error:
+        return None, str(error)
+    if not _cfg._is_plain_reg(preserved_info) or (preserved_info.st_dev, preserved_info.st_ino) != expected_identity:
+        return None, "保护名路径已被替换"
+    try:
+        guard_info = guard.lstat()
+    except FileNotFoundError:
+        if preserved_info.st_nlink == 1:
+            _clear_unlink_preserved_notice(prefix, preserved)
+        return None, None
+    except OSError as error:
+        return None, str(error)
+    if (
+        not _cfg._is_plain_reg(guard_info)
+        or (guard_info.st_dev, guard_info.st_ino) != expected_identity
+        or preserved_info.st_nlink < 2
+        or guard_info.st_nlink < 2
+    ):
+        return None, "保护名路径已被替换"
+    try:
+        rechecked = preserved.lstat()
+    except OSError as error:
+        return None, str(error)
+    if (
+        not _cfg._is_plain_reg(rechecked)
+        or (rechecked.st_dev, rechecked.st_ino) != expected_identity
+        or rechecked.st_nlink < 2
+    ):
+        return None, "保护名路径已被替换"
+    return guard_info, None
+
+
 def _cleanup_bin_guard_file(
     prefix: Path,
     guard: Path,
@@ -561,17 +619,17 @@ def _cleanup_bin_guard_file(
             return None
         except (OSError, _cfg.InstallError) as error:
             return str(error)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or _cfg.reparse_point(info)
-        ):
+        if not _cfg._is_plain_reg(info):
             return str(guard)
+        expected_identity = (info.st_dev, info.st_ino)
         try:
-            raw = guard.read_bytes()
+            actual_hash = _hash_verified_regular_file(guard, info)
+        except FileNotFoundError:
+            return None
         except OSError as error:
             return str(error)
-        actual_hash = _cfg.digest(raw)
+        if actual_hash is None:
+            return "保护名路径已被替换"
         if (
             info.st_nlink == 1
             and (
@@ -582,14 +640,30 @@ def _cleanup_bin_guard_file(
         ):
             try:
                 preserved = _preserve_launcher_last_name(prefix, guard)
-                info = guard.lstat()
-                actual_hash = _cfg.digest(guard.read_bytes())
             except FileNotFoundError:
-                if preserved is not None:
-                    _clear_unlink_preserved_notice(prefix, preserved)
                 return None
             except (OSError, _cfg.InstallError) as error:
                 return str(error)
+            verified_info, verify_issue = _verify_preserved_guard_for_unlink(
+                prefix, guard, preserved, expected_identity,
+            )
+            if verify_issue is not None:
+                return verify_issue
+            if verified_info is None:
+                return None
+            try:
+                verified_hash = _hash_verified_regular_file(guard, verified_info)
+            except FileNotFoundError:
+                with suppress(OSError, _cfg.InstallError):
+                    if preserved.lstat().st_nlink == 1:
+                        _clear_unlink_preserved_notice(prefix, preserved)
+                return None
+            except OSError as error:
+                return str(error)
+            if verified_hash is None:
+                return "保护名路径已被替换"
+            info = verified_info
+            actual_hash = verified_hash
         try:
             rel_path = guard.relative_to(prefix)
         except ValueError:
@@ -716,18 +790,76 @@ def _cleanup_target_bin_guards(
     return "、".join(issues) if issues else None
 
 
-def _cleanup_orphan_bin_unlink_artifacts(prefix: Path) -> None:
+def _has_valid_receipt(prefix: Path) -> bool:
+    receipt = prefix / _cfg.RECEIPT
+    if not _cfg.exists(receipt):
+        return False
+    try:
+        _cfg.safe_parent_chain(prefix, receipt.parent)
+        if not _cfg.regular(receipt):
+            return False
+        _pld.read_receipt(receipt)
+        return True
+    except (OSError, _cfg.InstallError, UnicodeError):
+        return False
+
+
+def _has_managed_bin_cleanup_authority(prefix: Path) -> bool:
+    if _has_valid_receipt(prefix):
+        return True
+    try:
+        if _mrk._has_pending_install_marker(prefix):
+            return True
+    except (OSError, _cfg.InstallError):
+        return False
+    base = prefix / _cfg.BASE
+    if not _cfg.exists(base):
+        return False
+    try:
+        _cfg.safe_parent_chain(prefix, base)
+        return _mrk._is_valid_committed_marker(base / _cfg.COMMITTED_MARKER)
+    except (OSError, _cfg.InstallError):
+        return False
+
+
+def _cleanup_orphan_bin_unlink_artifacts(
+    prefix: Path,
+    *,
+    allow_mutation: Optional[bool] = None,
+) -> None:
     if sys.platform == "win32" or not _cfg.exists(prefix):
         return
+    if allow_mutation is None:
+        allow_mutation = _has_managed_bin_cleanup_authority(prefix)
     bin_dir = prefix / _cfg.LAUNCHER.parent
     if not _cfg.exists(bin_dir):
         return
+    if not allow_mutation:
+        orphan_files: list[Path] = []
+        quarantine_dirs: list[Path] = []
+        try:
+            bin_info = bin_dir.lstat()
+            if not _cfg._is_plain_dir(bin_info):
+                return
+            _cfg.safe_parent_chain(prefix, bin_dir)
+            orphan_files, quarantine_dirs = _collect_bin_unlink_artifacts(prefix, bin_dir)
+        except (OSError, _cfg.InstallError):
+            return
+        suspects = list(orphan_files)
+        for quarantine in quarantine_dirs:
+            if not any(orphan.is_relative_to(quarantine) for orphan in orphan_files):
+                suspects.append(quarantine)
+        if suspects:
+            print(
+                "未确认受管安装或恢复记录，已原地保留疑似启动器保护残留：{}".format(
+                    "、".join(str(path) for path in suspects)
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        return
     bin_info = bin_dir.lstat()
-    if (
-        not stat.S_ISDIR(bin_info.st_mode)
-        or stat.S_ISLNK(bin_info.st_mode)
-        or _cfg.reparse_point(bin_info)
-    ):
+    if not _cfg._is_plain_dir(bin_info):
         raise _cfg.InstallError("安装命令目录不是普通目录：{}".format(bin_dir))
     _cfg.safe_parent_chain(prefix, bin_dir)
 
@@ -1208,7 +1340,16 @@ def _unlink_verified_file(
                     restored_guard_item,
                 )
     if issue is None and guard is not None and _cfg.exists(guard):
-        guard_info = guard.lstat()
+        try:
+            guard_info = guard.lstat()
+        except FileNotFoundError:
+            return issue
+        expected_identity = (active_item.dev, active_item.ino)
+        if (
+            not _cfg._is_plain_reg(guard_info)
+            or (guard_info.st_dev, guard_info.st_ino) != expected_identity
+        ):
+            return f"{item.rel}（保护名路径已被替换）"
         expected_hash = active_item.expected_hash
         if expected_hash is None:
             return f"{item.rel}（缺少启动器保护校验值）"
@@ -1217,9 +1358,18 @@ def _unlink_verified_file(
                 return f"{item.rel}（缺少启动器保护根目录）"
             try:
                 preserved_guard = _preserve_launcher_last_name(prefix, guard)
+            except FileNotFoundError:
+                return issue
             except (OSError, _cfg.InstallError) as error:
                 return f"{item.rel}（无法持久保留最后一个启动器保护名：{error}）"
-            guard_info = guard.lstat()
+            verified_info, verify_issue = _verify_preserved_guard_for_unlink(
+                prefix, guard, preserved_guard, expected_identity,
+            )
+            if verify_issue is not None:
+                return f"{item.rel}（{verify_issue}）"
+            if verified_info is None:
+                return issue
+            guard_info = verified_info
         cleanup_guard_item = _cfg._VerifiedFile.from_stat(
             guard.relative_to(root),
             guard_info,

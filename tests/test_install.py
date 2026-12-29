@@ -18,6 +18,7 @@ import threading
 import time
 from typing import Any, Optional
 import unittest
+import venv
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -634,6 +635,7 @@ raise SystemExit(manage_install.main())
         manager = source / "scripts/manage_install.py"
         manager.parent.mkdir()
         shutil.copy2(MANAGER, manager)
+        shutil.copy2(ROOT / "scripts/__init__.py", manager.parent / "__init__.py")
         shutil.copytree(
             ROOT / "scripts/installer",
             source / "scripts/installer",
@@ -11592,6 +11594,392 @@ manage_install.main()
                 self.assertIn(nested_payload, preserved_contents)
                 self.assertIn(str(preserved_contents[paired_payload]), res.stderr)
                 self.assertIn(str(preserved_contents[nested_payload]), res.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接保护")
+    def test_guard_replaced_after_last_name_archive_is_preserved_without_loss(self):
+        # Case 1: concurrent atomic replacement right after _preserve_launcher_last_name links guard.
+        self.prefix = self.root / "guard-replace-e2e"
+        self.manage("install")
+        bin_dir = self.prefix / manage_install.LAUNCHER.parent
+        guard = bin_dir / f".daily-fortune-unlink-guard-{'a' * 32}-{manage_install.LAUNCHER.name}"
+        old_payload = b"#!/bin/sh\n# archived old guard payload\n"
+        new_payload = b"#!/bin/sh\n# newly saved replacement at guard path\n"
+        guard.write_bytes(old_payload)
+
+        driver = f"""
+import os, sys, tempfile
+from pathlib import Path
+from scripts import manage_install
+
+guard = Path({str(guard)!r})
+new_payload = {new_payload!r}
+orig_emit = manage_install._emit_unlink_preserved_notice
+replaced = False
+
+def replace_on_emit(target):
+    global replaced
+    orig_emit(target)
+    if not replaced and target.name == manage_install.LAUNCHER.name:
+        replaced = True
+        fd, tmp_name = tempfile.mkstemp(prefix=".replace-", dir=str(guard.parent))
+        try:
+            os.write(fd, new_payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, guard)
+
+manage_install._emit_unlink_preserved_notice = replace_on_emit
+raise SystemExit(manage_install.main())
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", driver, "update", "--prefix", str(self.prefix)],
+            cwd=ROOT,
+            env=self.env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("保护名路径已被替换", proc.stderr)
+        self.assertIn(str(guard), proc.stderr)
+        self.assertTrue(guard.is_file())
+        self.assertEqual(guard.read_bytes(), new_payload)
+        preserved_old = [
+            p
+            for p in self.prefix.rglob("*")
+            if (
+                p.is_file()
+                and p.parent.name.startswith(manage_install.UNLINK_PRESERVED_PREFIX)
+                and p.read_bytes() == old_payload
+            )
+        ]
+        self.assertEqual(len(preserved_old), 1)
+        self.assertTrue((preserved_old[0].parent / manage_install.UNLINK_PRESERVED_NOTICE).is_file())
+        self.assertEqual(
+            len([p for p in self.prefix.rglob("*") if p.is_file() and p.read_bytes() == new_payload]),
+            1,
+        )
+
+        # Case 2: guard is replaced right before _preserve_launcher_last_name stats it.
+        guard2 = bin_dir / f".daily-fortune-unlink-guard-{'b' * 32}-{manage_install.LAUNCHER.name}"
+        old_payload2 = b"#!/bin/sh\n# old before preserve\n"
+        new_payload2 = b"#!/bin/sh\n# new before preserve\n"
+        guard2.write_bytes(old_payload2)
+        real_preserve = manage_install._preserve_launcher_last_name
+        swapped = False
+
+        def swap_before_preserve(prefix_arg, source_arg):
+            nonlocal swapped
+            if source_arg == guard2 and not swapped:
+                swapped = True
+                guard2.unlink()
+                guard2.write_bytes(new_payload2)
+            return real_preserve(prefix_arg, source_arg)
+
+        with (
+            patch.object(manage_install, "_preserve_launcher_last_name", side_effect=swap_before_preserve),
+            redirect_stderr(io.StringIO()),
+        ):
+            issue2 = manage_install._cleanup_bin_guard_file(self.prefix, guard2, None, keep_last_name=True)
+        self.assertTrue(swapped)
+        self.assertEqual(issue2, "保护名路径已被替换")
+        self.assertEqual(guard2.read_bytes(), new_payload2)
+
+        # Case 3: _unlink_verified_file detects same-bytes replacement inode after last-name archive.
+        staged_rel = manage_install.LAUNCHER.parent / f"{manage_install.STAGED_LAUNCHER_PREFIX}{'c' * 32}"
+        staged = self.prefix / staged_rel
+        same_bytes = b"#!/bin/sh\necho same bytes different inode\n"
+        staged.write_bytes(same_bytes)
+        staged_item = manage_install._VerifiedFile.from_stat(
+            staged_rel,
+            staged.lstat(),
+            rel=staged_rel.as_posix(),
+            expected_hash=manage_install.digest(same_bytes),
+        )
+        orig_emit = manage_install._emit_unlink_preserved_notice
+        created_guard: Optional[Path] = None
+        new_guard_inode: Optional[tuple[int, int]] = None
+
+        def replace_guard_same_bytes(target):
+            nonlocal created_guard, new_guard_inode
+            orig_emit(target)
+            guards = list(bin_dir.glob(f".daily-fortune-unlink-guard-*-{staged.name}"))
+            self.assertEqual(len(guards), 1)
+            created_guard = guards[0]
+            fd, tmp_name = tempfile.mkstemp(prefix=".same-bytes-", dir=str(bin_dir))
+            try:
+                os.write(fd, same_bytes)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, created_guard)
+            info = created_guard.lstat()
+            new_guard_inode = (info.st_dev, info.st_ino)
+
+        with (
+            patch.object(manage_install, "_emit_unlink_preserved_notice", side_effect=replace_guard_same_bytes),
+            redirect_stderr(io.StringIO()),
+        ):
+            issue3 = manage_install._unlink_verified_file(
+                self.prefix,
+                staged_item,
+                verify_identity=True,
+                prefix=self.prefix,
+            )
+        self.assertIsNotNone(issue3)
+        assert issue3 is not None and created_guard is not None and new_guard_inode is not None
+        self.assertIn("保护名路径已被替换", issue3)
+        self.assertTrue(created_guard.is_file())
+        self.assertEqual(created_guard.read_bytes(), same_bytes)
+        cur_info = created_guard.lstat()
+        self.assertEqual((cur_info.st_dev, cur_info.st_ino), new_guard_inode)
+
+    @unittest.skipIf(sys.platform == "win32", "使用 POSIX shell 入口脚本")
+    def test_installer_entrypoints_work_when_site_packages_has_scripts_package(self):
+        venv_dir = self.root / "shadow-venv"
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(venv_dir)
+        venv_python = venv_dir / "bin/python"
+        purelib = Path(
+            subprocess.check_output(
+                [str(venv_python), "-I", "-B", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                cwd=self.root,
+                text=True,
+                timeout=30,
+            ).strip()
+        )
+        shadow_pkg = purelib / "scripts"
+        shadow_pkg.mkdir(parents=True, exist_ok=True)
+        (shadow_pkg / "__init__.py").write_text("SHADOWED = True\n", encoding="utf-8")
+
+        shadow_probe = subprocess.run(
+            [str(venv_python), "-I", "-B", "-c", "import scripts; print(scripts.__file__)"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(shadow_probe.returncode, 0, shadow_probe.stdout + shadow_probe.stderr)
+        self.assertEqual(Path(shadow_probe.stdout.strip()).resolve(), (shadow_pkg / "__init__.py").resolve())
+
+        shadow_env = dict(self.env, PYTHON=str(venv_python))
+        for script in ("install.sh", "update.sh", "uninstall.sh"):
+            help_res = subprocess.run(
+                ["/bin/sh", str(ROOT / script), "--help"],
+                cwd=self.root,
+                env=shadow_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(help_res.returncode, 0, help_res.stdout + help_res.stderr)
+
+        direct_help = subprocess.run(
+            [str(venv_python), "-I", "-B", str(MANAGER), "--help"],
+            cwd=self.root,
+            env=shadow_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(direct_help.returncode, 0, direct_help.stdout + direct_help.stderr)
+
+        self.prefix = self.root / "shadowed-prefix"
+        inst_res = subprocess.run(
+            ["/bin/sh", str(ROOT / "install.sh"), "--prefix", str(self.prefix)],
+            cwd=self.root,
+            env=shadow_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(inst_res.returncode, 0, inst_res.stdout + inst_res.stderr)
+        self.assertEqual(self.run_installed("--version").strip(), CURRENT)
+
+        upd_res = subprocess.run(
+            ["/bin/sh", str(ROOT / "update.sh"), "--prefix", str(self.prefix)],
+            cwd=self.root,
+            env=shadow_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(upd_res.returncode, 0, upd_res.stdout + upd_res.stderr)
+
+        uninst_res = subprocess.run(
+            ["/bin/sh", str(ROOT / "uninstall.sh"), "--prefix", str(self.prefix)],
+            cwd=self.root,
+            env=shadow_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(uninst_res.returncode, 0, uninst_res.stdout + uninst_res.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "需要 POSIX 同卷硬链接与隔离目录清理")
+    def test_orphan_bin_cleanup_gates_on_managed_installation_and_handles_all_interruption_paths(self):
+        # Subtest A: unmanaged directory keeps guard-like and quarantine-like user files intact.
+        for action in ("update", "uninstall"):
+            with self.subTest(unmanaged_action=action):
+                unmanaged = self.root / f"unmanaged-{action}"
+                q_manual = unmanaged / "bin" / f".{manage_install.LAUNCHER.name}.unlink-manual"
+                q_manual.mkdir(parents=True)
+                manual_file = q_manual / manage_install.LAUNCHER.name
+                manual_bytes = b"#!/bin/sh\necho user manual backup\n"
+                manual_file.write_bytes(manual_bytes)
+                sibling = unmanaged / "bin/keep-sibling.txt"
+                sibling_bytes = b"keep unrelated file\n"
+                sibling.write_bytes(sibling_bytes)
+                guard_like = unmanaged / "bin" / f".daily-fortune-unlink-guard-{'e' * 32}-{manage_install.LAUNCHER.name}"
+                guard_bytes = b"#!/bin/sh\necho user guard-like file\n"
+                guard_like.write_bytes(guard_bytes)
+
+                res = subprocess.run(
+                    [sys.executable, "-I", "-B", str(MANAGER), action, "--prefix", str(unmanaged)],
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("未确认受管安装或恢复记录", res.stderr)
+                self.assertEqual(manual_file.read_bytes(), manual_bytes)
+                self.assertEqual(sibling.read_bytes(), sibling_bytes)
+                self.assertEqual(guard_like.read_bytes(), guard_bytes)
+                self.assertFalse(list(unmanaged.rglob(f"{manage_install.UNLINK_PRESERVED_PREFIX}*")))
+
+        unmanaged_inst = self.root / "unmanaged-install"
+        q_manual_i = unmanaged_inst / "bin" / f".{manage_install.LAUNCHER.name}.unlink-manual"
+        q_manual_i.mkdir(parents=True)
+        manual_file_i = q_manual_i / manage_install.LAUNCHER.name
+        manual_file_i.write_bytes(b"#!/bin/sh\necho manual during install\n")
+        guard_like_i = unmanaged_inst / "bin" / f".daily-fortune-unlink-guard-{'f' * 32}-{manage_install.LAUNCHER.name}"
+        guard_like_i.write_bytes(b"#!/bin/sh\necho user guard during install\n")
+        inst_res = subprocess.run(
+            [sys.executable, "-I", "-B", str(MANAGER), "install", "--prefix", str(unmanaged_inst)],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(inst_res.returncode, 0, inst_res.stdout + inst_res.stderr)
+        self.assertIn("未确认受管安装或恢复记录", inst_res.stderr)
+        self.assertEqual(manual_file_i.read_bytes(), b"#!/bin/sh\necho manual during install\n")
+        self.assertEqual(guard_like_i.read_bytes(), b"#!/bin/sh\necho user guard during install\n")
+        self.assertFalse(list(unmanaged_inst.rglob(f"{manage_install.UNLINK_PRESERVED_PREFIX}*")))
+
+        # Subtest B: interrupted initial install leaving staged launcher guard is cleaned by install/update/uninstall.
+        for retry_action in ("install", "update", "uninstall"):
+            with self.subTest(interrupted_initial_retry=retry_action):
+                self.prefix = self.root / f"init-install-bin-guard-{retry_action}"
+                kill1_driver = """
+import os, sys
+from pathlib import Path
+from scripts import manage_install
+
+orig_rename = manage_install.rename_exclusive
+def stop_at_tx(src, dst):
+    orig_rename(src, dst)
+    if Path(dst).name == manage_install.TRANSACTION:
+        os._exit(73)
+
+manage_install.rename_exclusive = stop_at_tx
+manage_install.main()
+"""
+                k1 = subprocess.run(
+                    [sys.executable, "-B", "-c", kill1_driver, "install", "--prefix", str(self.prefix)],
+                    cwd=ROOT,
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(k1.returncode, 73, k1.stdout + k1.stderr)
+                journal = manage_install._parse_journal(self.base / manage_install.TRANSACTION)
+                assert journal.staged_launcher is not None
+                staged_name = Path(journal.staged_launcher).name
+                bin_dir = self.prefix / "bin"
+                init_guard = bin_dir / f".daily-fortune-unlink-guard-{'7' * 32}-{staged_name}"
+                init_guard_payload = b"#!/bin/sh\n# guard left on interrupted initial install\n"
+                init_guard.write_bytes(init_guard_payload)
+                init_q = bin_dir / f".{staged_name}.unlink-init1"
+                init_q.mkdir()
+
+                retry = self.manage(retry_action)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                bin_after = [p.name for p in bin_dir.iterdir()]
+                self.assertEqual(bin_after, [] if retry_action == "uninstall" else [self.launcher.name])
+                self.assertTrue(
+                    any(
+                        p.is_file() and p.read_bytes() == init_guard_payload
+                        for p in self.prefix.rglob(f"{manage_install.UNLINK_PRESERVED_PREFIX}*/*")
+                    )
+                )
+
+        # Subtest C: double-interrupted uninstall leaving COMMITTED_MARKER + orphan guard/quarantine in bin/.
+        for retry_action in ("uninstall", "install", "update"):
+            with self.subTest(double_interrupted_uninstall_retry=retry_action):
+                self.prefix = self.root / f"double-kill-uninstall-{retry_action}"
+                self.manage("install")
+                self.run_installed("--plain")
+                state_before = {p.name: p.read_bytes() for p in (self.base / "state").iterdir()}
+
+                kill1_uninstall = """
+import os
+from pathlib import Path
+from scripts import manage_install
+
+orig_rename = manage_install.rename_exclusive
+def stop_after_cleanup_rename(src, dst):
+    orig_rename(src, dst)
+    if Path(dst).name.startswith(manage_install.CLEANUP_PREFIX):
+        os._exit(74)
+
+manage_install.rename_exclusive = stop_after_cleanup_rename
+manage_install.main()
+"""
+                k1 = subprocess.run(
+                    [sys.executable, "-B", "-c", kill1_uninstall, "uninstall", "--prefix", str(self.prefix)],
+                    cwd=ROOT,
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(k1.returncode, 74, k1.stdout + k1.stderr)
+                self.assertFalse((self.prefix / manage_install.RECEIPT).exists())
+                self.assertTrue((self.base / manage_install.COMMITTED_MARKER).is_file())
+
+                # Leave an orphan guard + empty quarantine in bin/ (simulating Kill #2 during unlink).
+                bin_dir = self.prefix / "bin"
+                bin_dir.mkdir(exist_ok=True)
+                orphan_guard = bin_dir / f".daily-fortune-unlink-guard-{'9' * 32}-{manage_install.LAUNCHER.name}"
+                guard_payload = b"#!/bin/sh\n# orphan guard after committed uninstall\n"
+                orphan_guard.write_bytes(guard_payload)
+                empty_q = bin_dir / f".{manage_install.STAGED_LAUNCHER_PREFIX}{'8' * 32}.unlink-kill2"
+                empty_q.mkdir()
+
+                retry = subprocess.run(
+                    [sys.executable, "-I", "-B", str(MANAGER), retry_action, "--prefix", str(self.prefix)],
+                    env=self.env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    retry.returncode,
+                    1 if retry_action == "update" else 0,
+                    retry.stdout + retry.stderr,
+                )
+                bin_after = [p.name for p in bin_dir.iterdir()]
+                self.assertEqual(bin_after, [self.launcher.name] if retry_action == "install" else [])
+                self.assertTrue(
+                    any(
+                        p.is_file() and p.read_bytes() == guard_payload
+                        for p in self.prefix.rglob(f"{manage_install.UNLINK_PRESERVED_PREFIX}*/*")
+                    )
+                )
                 self.assertEqual({p.name: p.read_bytes() for p in (self.base / "state").iterdir()}, state_before)
 
 

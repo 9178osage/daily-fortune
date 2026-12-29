@@ -669,6 +669,7 @@ def _cleanup_stale_staging(prefix: Path) -> _cfg._StaleCleanupReport:
     _cfg.safe_parent_chain(prefix, base)
     reverted_install = False
     cleaned_staging = False
+    cleaned_records = False
     staging = base / _cfg.STAGING
     if _cfg.exists(staging):
         info = staging.lstat()
@@ -731,6 +732,7 @@ def _cleanup_stale_staging(prefix: Path) -> _cfg._StaleCleanupReport:
             if parsed_bin is None:
                 _preserve_unverified_directory(prefix, entry, "暂存启动器清理记录异常")
                 continue
+            cleaned_records = True
             rel_path, hashes = parsed_bin
             outcome = _cleanup_registered_bin_file_detailed(prefix, rel_path, hashes)
             if outcome.status == "unlink_failed":
@@ -755,7 +757,7 @@ def _cleanup_stale_staging(prefix: Path) -> _cfg._StaleCleanupReport:
                 _preserve_unverified_directory(prefix, entry, "清理目录名称非程序生成")
                 continue
             tag = match.group("phase")
-            _cleanup_verified_directory(
+            result = _cleanup_verified_directory(
                 prefix,
                 entry,
                 label="遗留清理目录",
@@ -763,12 +765,17 @@ def _cleanup_stale_staging(prefix: Path) -> _cfg._StaleCleanupReport:
                 promote_commit=True,
                 cleanup_tag=tag,
             )
+            if result.journal_valid or result.empty_removed:
+                cleaned_records = True
     staging_outcome: Optional[str] = None
     if reverted_install:
         staging_outcome = "reverted_install"
     elif cleaned_staging:
         staging_outcome = "cleaned_staging"
-    return _cfg._StaleCleanupReport(staging_outcome=staging_outcome)
+    return _cfg._StaleCleanupReport(
+        staging_outcome=staging_outcome,
+        cleaned_records=cleaned_records,
+    )
 
 
 def _verify_expected_tree_files(

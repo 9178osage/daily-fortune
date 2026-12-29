@@ -567,6 +567,11 @@ raise SystemExit(manage_install.main())
         manager = source / "scripts"
         manager.mkdir()
         shutil.copy2(ROOT / "scripts/manage_install.py", manager / "manage_install.py")
+        shutil.copytree(
+            ROOT / "scripts/installer",
+            manager / "installer",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
         shutil.copy2(ROOT / "scripts/manage_install.ps1", manager / "manage_install.ps1")
         shutil.copy2(ROOT / "install.ps1", source / "install.ps1")
         self.manage("install", source_directory=source, expected_exit=1)

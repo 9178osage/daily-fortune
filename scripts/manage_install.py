@@ -25,9 +25,21 @@ else:
     import fcntl as fcntl
 import types
 
-_REPO_ROOT = str(Path(__file__).resolve().parents[1])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+def _bootstrap_package_imports() -> None:
+    script_dir = Path(__file__).resolve().parent
+    repo_root = str(script_dir.parent)
+    if not sys.path or sys.path[0] != repo_root:
+        sys.path.insert(0, repo_root)
+    if __name__ == "__main__":
+        existing = sys.modules.get("scripts")
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            if existing_file is None or Path(existing_file).resolve().parent != script_dir:
+                for name in [key for key in sys.modules if key == "scripts" or key.startswith("scripts.")]:
+                    del sys.modules[name]
+
+
+_bootstrap_package_imports()
 
 from scripts.installer import config as _cfg  # noqa: E402
 from scripts.installer import fs_ops as _fs  # noqa: E402
@@ -771,8 +783,18 @@ def main():
                     lock_existed = True
             cleanup = _cln._cleanup_stale_staging(prefix)
             recovered = _rec.recover_change(prefix)
-            _ulk._cleanup_orphan_bin_unlink_artifacts(prefix)
             committed = _mrk._read_committed_marker(prefix) if recovered is None else None
+            _ulk._cleanup_orphan_bin_unlink_artifacts(
+                prefix,
+                allow_mutation=(
+                    recovered is not None
+                    or cleanup.staging_outcome is not None
+                    or cleanup.cleaned_records
+                    or committed is not None
+                    or _mrk._has_pending_install_marker(prefix)
+                    or _ulk._has_valid_receipt(prefix)
+                ),
+            )
             if (
                 recovered is None
                 and committed is None

@@ -457,6 +457,7 @@ class _CleanupResult:
 @dataclass(frozen=True)
 class _StaleCleanupReport:
     staging_outcome: Optional[str] = None
+    cleaned_records: bool = False
 
 
 @dataclass(frozen=True)

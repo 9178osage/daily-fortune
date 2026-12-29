@@ -2260,7 +2260,7 @@ def _is_unlink_guard_name(name: str) -> bool:
     )
 
 
-def _unlink_quarantine_guard_name(name: str) -> Optional[str]:
+def _bin_unlink_quarantine_inner_name(name: str) -> Optional[str]:
     if not name.startswith("."):
         return None
     embedded = name[1:]
@@ -2268,11 +2268,29 @@ def _unlink_quarantine_guard_name(name: str) -> Optional[str]:
     marker_at = embedded.rfind(marker)
     if marker_at <= 0:
         return None
-    guard_name = embedded[:marker_at]
+    inner_name = embedded[:marker_at]
     suffix = embedded[marker_at + len(marker):]
     if not suffix or re.fullmatch(r"[A-Za-z0-9_]{1,32}", suffix) is None:
         return None
-    return guard_name if _is_unlink_guard_name(guard_name) else None
+    if (
+        inner_name == LAUNCHER.name
+        or STAGED_LAUNCHER_NAME.fullmatch(inner_name) is not None
+        or _is_unlink_guard_name(inner_name)
+    ):
+        return inner_name
+    return None
+
+
+def _unlink_quarantine_guard_name(name: str) -> Optional[str]:
+    inner_name = _bin_unlink_quarantine_inner_name(name)
+    return inner_name if inner_name is not None and _is_unlink_guard_name(inner_name) else None
+
+
+def _is_unlink_guard_for_target(name: str, target_name: str) -> bool:
+    return (
+        _is_unlink_guard_name(name)
+        and name[len(".daily-fortune-unlink-guard-") + 33:] == target_name
+    )
 
 
 def _unlink_guard_parent_paths(prefix: Path) -> list[Path]:
@@ -2613,6 +2631,296 @@ def _preserve_launcher_last_name(prefix: Path, source: Path) -> Path:
             if not any(archive_dir.iterdir()):
                 archive_dir.rmdir()
         raise
+
+
+def _recover_quarantined_bin_target(prefix: Path, target: Path) -> Optional[str]:
+    if sys.platform == "win32" or not exists(target.parent):
+        return None
+    try:
+        safe_parent_chain(prefix, target.parent)
+        parent_info = target.parent.lstat()
+    except (OSError, InstallError) as error:
+        return str(error)
+    if (
+        not stat.S_ISDIR(parent_info.st_mode)
+        or stat.S_ISLNK(parent_info.st_mode)
+        or reparse_point(parent_info)
+    ):
+        return str(target.parent)
+    for entry in sorted(target.parent.iterdir()):
+        if _bin_unlink_quarantine_inner_name(entry.name) != target.name:
+            continue
+        try:
+            entry_info = entry.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            return str(error)
+        if (
+            not stat.S_ISDIR(entry_info.st_mode)
+            or stat.S_ISLNK(entry_info.st_mode)
+            or reparse_point(entry_info)
+        ):
+            continue
+        safe_parent_chain(prefix, entry)
+        quarantined = entry / target.name
+        if exists(quarantined) and not exists(target):
+            try:
+                qinfo = quarantined.lstat()
+                if (
+                    stat.S_ISREG(qinfo.st_mode)
+                    and not stat.S_ISLNK(qinfo.st_mode)
+                    and not reparse_point(qinfo)
+                ):
+                    rename_exclusive(quarantined, target)
+                    _fsync_dir_required(target.parent)
+                    _fsync_dir_required(entry)
+            except FileExistsError:
+                pass
+            except (OSError, InstallError) as error:
+                return str(error)
+        try:
+            entry.rmdir()
+            _fsync_dir_required(target.parent)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                continue
+            return str(error)
+        except InstallError as error:
+            return str(error)
+    return None
+
+
+def _cleanup_bin_guard_file(
+    prefix: Path,
+    guard: Path,
+    candidate_hashes: Optional[list[str]],
+    *,
+    keep_last_name: bool,
+) -> Optional[str]:
+    if sys.platform != "win32":
+        guard_parent = guard.parent
+        preserved: Optional[Path] = None
+        try:
+            safe_parent_chain(prefix, guard_parent)
+            info = guard.lstat()
+        except FileNotFoundError:
+            return None
+        except (OSError, InstallError) as error:
+            return str(error)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_ISLNK(info.st_mode)
+            or reparse_point(info)
+        ):
+            return str(guard)
+        try:
+            raw = guard.read_bytes()
+        except OSError as error:
+            return str(error)
+        actual_hash = digest(raw)
+        if (
+            info.st_nlink == 1
+            and (
+                keep_last_name
+                or candidate_hashes is None
+                or actual_hash not in candidate_hashes
+            )
+        ):
+            try:
+                preserved = _preserve_launcher_last_name(prefix, guard)
+                info = guard.lstat()
+                actual_hash = digest(guard.read_bytes())
+            except FileNotFoundError:
+                if preserved is not None:
+                    _clear_unlink_preserved_notice(prefix, preserved)
+                return None
+            except (OSError, InstallError) as error:
+                return str(error)
+        try:
+            rel_path = guard.relative_to(prefix)
+        except ValueError:
+            return str(guard)
+        item = _VerifiedFile(
+            rel=rel_path.as_posix(),
+            rel_path=rel_path,
+            dev=info.st_dev,
+            ino=info.st_ino,
+            size=info.st_size,
+            mtime_ns=info.st_mtime_ns,
+            ctime_ns=info.st_ctime_ns,
+            expected_kind="file",
+            expected_hash=actual_hash,
+        )
+        issue = _unlink_verified_file_unprotected(prefix, item)
+        if issue is not None:
+            return issue
+        _fsync_dir_required(guard_parent)
+        if preserved is not None:
+            _clear_unlink_preserved_notice(prefix, preserved)
+    return None
+
+
+def _collect_bin_unlink_artifacts(
+    prefix: Path,
+    root: Path,
+    *,
+    target_name: Optional[str] = None,
+) -> tuple[list[Path], list[Path]]:
+    guard_files: list[Path] = []
+    quarantine_dirs: list[Path] = []
+    pending_dirs = [root]
+    seen_dirs: set[tuple[int, int]] = set()
+    while pending_dirs:
+        directory = pending_dirs.pop()
+        try:
+            dir_info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        identity = (dir_info.st_dev, dir_info.st_ino)
+        if identity in seen_dirs:
+            continue
+        seen_dirs.add(identity)
+        for entry in sorted(directory.iterdir()):
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                continue
+            is_dir = (
+                stat.S_ISDIR(info.st_mode)
+                and not stat.S_ISLNK(info.st_mode)
+                and not reparse_point(info)
+            )
+            if is_dir:
+                inner_name = _bin_unlink_quarantine_inner_name(entry.name)
+                if inner_name is not None and (
+                    target_name is None
+                    or inner_name == target_name
+                    or _is_unlink_guard_for_target(inner_name, target_name)
+                ):
+                    safe_parent_chain(prefix, entry)
+                    quarantine_dirs.append(entry)
+                    pending_dirs.append(entry)
+                continue
+            if (
+                stat.S_ISREG(info.st_mode)
+                and not stat.S_ISLNK(info.st_mode)
+                and not reparse_point(info)
+            ):
+                matches_guard = (
+                    _is_unlink_guard_name(entry.name)
+                    if target_name is None
+                    else _is_unlink_guard_for_target(entry.name, target_name)
+                )
+                if matches_guard or (
+                    directory != root
+                    and entry.name == _bin_unlink_quarantine_inner_name(directory.name)
+                ):
+                    guard_files.append(entry)
+    return guard_files, quarantine_dirs
+
+
+def _cleanup_target_bin_guards(
+    prefix: Path,
+    target: Path,
+    candidate_hashes: Optional[list[str]],
+    *,
+    keep_last_name: bool,
+) -> Optional[str]:
+    if sys.platform == "win32" or not exists(target.parent):
+        return None
+    parent = target.parent
+    try:
+        safe_parent_chain(prefix, parent)
+        parent_info = parent.lstat()
+    except (OSError, InstallError) as error:
+        return str(error)
+    if (
+        not stat.S_ISDIR(parent_info.st_mode)
+        or stat.S_ISLNK(parent_info.st_mode)
+        or reparse_point(parent_info)
+    ):
+        return str(parent)
+
+    guard_files, quarantine_dirs = _collect_bin_unlink_artifacts(
+        prefix, parent, target_name=target.name,
+    )
+    issues: list[str] = []
+    for guard in guard_files:
+        issue = _cleanup_bin_guard_file(
+            prefix,
+            guard,
+            candidate_hashes,
+            keep_last_name=keep_last_name,
+        )
+        if issue is not None:
+            issues.append(issue)
+    for quarantine in sorted(quarantine_dirs, key=lambda path: len(path.parts), reverse=True):
+        try:
+            quarantine.rmdir()
+            _fsync_dir_required(quarantine.parent)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                issues.append(str(error))
+        except InstallError as error:
+            issues.append(str(error))
+    return "、".join(issues) if issues else None
+
+
+def _cleanup_orphan_bin_unlink_artifacts(prefix: Path) -> None:
+    if sys.platform == "win32" or not exists(prefix):
+        return
+    bin_dir = prefix / LAUNCHER.parent
+    if not exists(bin_dir):
+        return
+    bin_info = bin_dir.lstat()
+    if (
+        not stat.S_ISDIR(bin_info.st_mode)
+        or stat.S_ISLNK(bin_info.st_mode)
+        or reparse_point(bin_info)
+    ):
+        raise InstallError("安装命令目录不是普通目录：{}".format(bin_dir))
+    safe_parent_chain(prefix, bin_dir)
+
+    orphan_files, quarantine_dirs = _collect_bin_unlink_artifacts(prefix, bin_dir)
+    for orphan in orphan_files:
+        issue = _cleanup_bin_guard_file(
+            prefix,
+            orphan,
+            None,
+            keep_last_name=True,
+        )
+        if issue is not None:
+            print(
+                "遗留启动器保护文件未能清理（{}）：{}".format(issue, orphan),
+                file=sys.stderr,
+                flush=True,
+            )
+
+    for quarantine in sorted(quarantine_dirs, key=lambda path: len(path.parts), reverse=True):
+        try:
+            quarantine.rmdir()
+            _fsync_dir_required(quarantine.parent)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                continue
+            print(
+                "空启动器隔离目录暂未清理：{}（{}）".format(quarantine, error),
+                file=sys.stderr,
+                flush=True,
+            )
+        except InstallError as error:
+            print(
+                "空启动器隔离目录暂未同步：{}（{}）".format(quarantine, error),
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def _archive_preserved_on_source_volume(
@@ -4940,7 +5248,19 @@ def _cleanup_registered_bin_file_detailed(
     keep_last_name: bool = True,
 ) -> _BinCleanupOutcome:
     target = prefix / rel_path
+    if sys.platform != "win32":
+        quarantine_issue = _recover_quarantined_bin_target(prefix, target)
+        if quarantine_issue is not None:
+            return _BinCleanupOutcome(status="unlink_failed", rel_path=rel_path, issue=quarantine_issue)
     if not exists(target):
+        guard_issue = _cleanup_target_bin_guards(
+            prefix,
+            target,
+            candidate_hashes,
+            keep_last_name=keep_last_name,
+        )
+        if guard_issue is not None:
+            return _BinCleanupOutcome(status="unlink_failed", rel_path=rel_path, issue=guard_issue)
         return _BinCleanupOutcome(status="cleaned", rel_path=rel_path)
     try:
         safe_parent_chain(prefix, target.parent)
@@ -4957,6 +5277,12 @@ def _cleanup_registered_bin_file_detailed(
         print("暂存启动器读取失败，已保留原文件：{}（{}）".format(target, error), file=sys.stderr)
         return _BinCleanupOutcome(status="unverified", rel_path=rel_path, issue=rel_path)
     if actual_hash not in candidate_hashes:
+        _cleanup_target_bin_guards(
+            prefix,
+            target,
+            candidate_hashes,
+            keep_last_name=keep_last_name,
+        )
         print("暂存启动器含未验证内容或无法删除，已保留原文件：{}".format(target), file=sys.stderr)
         return _BinCleanupOutcome(status="unverified", rel_path=rel_path, issue=rel_path)
     if not keep_last_name:
@@ -4967,6 +5293,14 @@ def _cleanup_registered_bin_file_detailed(
                 return _BinCleanupOutcome(
                     status="unlink_failed", rel_path=rel_path, issue=str(error), matched_hash=actual_hash,
                 )
+        guard_issue = _cleanup_target_bin_guards(
+            prefix,
+            target,
+            candidate_hashes,
+            keep_last_name=False,
+        )
+        if guard_issue is not None:
+            return _BinCleanupOutcome(status="unlink_failed", rel_path=rel_path, issue=guard_issue)
         return _BinCleanupOutcome(status="cleaned", rel_path=rel_path)
     item = _VerifiedFile(
         rel=rel_path,
@@ -4986,6 +5320,14 @@ def _cleanup_registered_bin_file_detailed(
         prefix=prefix,
     )
     if issue is None:
+        guard_issue = _cleanup_target_bin_guards(
+            prefix,
+            target,
+            candidate_hashes,
+            keep_last_name=True,
+        )
+        if guard_issue is not None:
+            return _BinCleanupOutcome(status="unlink_failed", rel_path=rel_path, issue=guard_issue)
         return _BinCleanupOutcome(status="cleaned", rel_path=rel_path)
     if issue == rel_path:
         print("暂存启动器含未验证内容或无法删除，已保留原文件：{}".format(target), file=sys.stderr)
@@ -5025,6 +5367,11 @@ def _cleanup_staged_launcher(
         if rel_path is None:
             continue
         target = prefix / rel_path
+        if sys.platform != "win32":
+            quarantine_issue = _recover_quarantined_bin_target(prefix, target)
+            if quarantine_issue is not None:
+                issues.append(quarantine_issue)
+                continue
         if (
             archive_old_on_commit
             and old_launcher_hash is not None
@@ -5044,6 +5391,11 @@ def _cleanup_staged_launcher(
                     archived_old = _archive_launcher_on_volume(prefix, target, backup_id=journal.backup_id)
                     if not _matches_file_digest(archived_old, old_launcher_hash):
                         issues.append(str(archived_old))
+                    guard_issue = _cleanup_target_bin_guards(
+                        prefix, target, candidate_hashes, keep_last_name=True,
+                    )
+                    if guard_issue is not None:
+                        issues.append(guard_issue)
                     continue
             except (OSError, InstallError) as error:
                 print("暂存启动器校验失败，已保留原文件：{}（{}）".format(target, error), file=sys.stderr)
@@ -9156,6 +9508,7 @@ def main():
                     lock_existed = True
             cleanup = _cleanup_stale_staging(prefix)
             recovered = recover_change(prefix)
+            _cleanup_orphan_bin_unlink_artifacts(prefix)
             committed = _read_committed_marker(prefix) if recovered is None else None
             if (
                 recovered is None
